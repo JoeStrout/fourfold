@@ -288,21 +288,18 @@ int runServe(const std::vector<std::string>& args, std::ostream& out, std::ostre
     // On a Unix socket (its own, or systemd's, which has no port): behind
     // fourfold front, which provides HTTPS and is trusted as a proxy.
     bool onUnixSocket = !options.unixSocket.empty() || (options.listenSocket && server->port() == 0);
-    out << "\nKnown limits:\n";
+    std::string limits;
     if (!serve.tls && !onUnixSocket) {
-        out << "  - No TLS here. Put it behind a proxy that provides HTTPS, or use --tls"
-            << (serve.plainHttp ? " (--plain-http: cookies aren't marked Secure, so\n    use plain HTTP only on a network you trust)" : "")
-            << ".\n";
+        limits += std::string("  - No TLS here. Put it behind a proxy that provides HTTPS, or use --tls") +
+                  (serve.plainHttp ? " (--plain-http: cookies aren't marked Secure, so\n    use plain HTTP only on a network you trust)" : "") +
+                  ".\n";
+        if (server->config()->proxy.trust.empty()) {
+            limits += "  - No trusted proxy (config.proxy.trust): behind a proxy, every visitor seems\n"
+                      "    to come from its address, and rate limits count them all together.\n";
+        }
     }
-    out << "  - No per-request memory limit yet: a script can use as much memory as the\n"
-        << "    machine has (time and instruction limits do apply). Set one for the\n"
-        << "    process (MemoryMax= in systemd).\n"
-        << (!serve.tls && server->config()->proxy.trust.empty() && !onUnixSocket
-                ? "  - No trusted proxy (config.proxy.trust): behind a proxy, every visitor seems\n"
-                  "    to come from its address, and rate limits count them all together.\n"
-                : "")
-        << "Ctrl-C or SIGTERM stops it, after the requests in flight.\n"
-        << std::flush;
+    if (!limits.empty()) out << "\nKnown limits:\n" << limits;
+    out << "Ctrl-C or SIGTERM stops it, after the requests in flight.\n" << std::flush;
     signals.run(server->loop(), [&server] { server->shutdown(std::chrono::seconds(30)); });
     return kExitOk;
 }

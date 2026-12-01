@@ -965,8 +965,9 @@ file.saveRaw "numbers.dat", r
 A negative offset counts from the end: `r.byte(-1)` is the last byte. An
 offset outside the buffer is an error.
 
-A `RawData` can be up to 16 MB, and all the `RawData` one request makes can
-total up to 64 MB. `RawData` can't be stored in `session` or `data`, or sent
+A `RawData` can be up to 16 MB, and the ones a request keeps count toward
+its memory limit (64 MB; see [Limits on each request](#limits-on-each-request)).
+`RawData` can't be stored in `session` or `data`, or sent
 with `json()`; save it with `file.saveRaw`.
 
 ### Many visitors at once
@@ -1636,7 +1637,7 @@ on a server is covered in the [admin guide](../admin/admin_guide.md#mail-for-sig
 | `mail.smtpSecurity` | `"starttls"` | `"starttls"` (required), `"tls"` (port 465), or `"none"` (only for a server on the same machine) |
 | `mail.smtpUser`, `passwordSecret` | | the login, and the name of the secret holding the password |
 | `mail.postmarkTokenSecret`, `postmarkStream` | stream `"outbound"` | for Postmark: the secret holding the server token |
-| `budget.instructions`, `budget.seconds` | 10,000,000; 10 | each request's limits |
+| `budget.instructions`, `budget.seconds`, `budget.memoryMB` | 10,000,000; 10; 64 | each request's limits |
 | `session.capKB` | 64 | the largest `session` |
 | `session.anonIdleHours`, `anonMaxDays` | 24; 7 | when an anonymous session ends |
 | `session.userIdleDays`, `userMaxDays` | 14; 30 | when a signed-in session ends |
@@ -1662,7 +1663,7 @@ on a server is covered in the [admin guide](../admin/admin_guide.md#mail-for-sig
 | `mail.appPerHour` | 100 | the most messages `mail.send` may send an hour, for the whole app |
 | `jobs.timeZone` | `"UTC"` | the [schedule's](#on-a-schedule-codeschedulems) time zone: an IANA name like `"America/Denver"` |
 | `jobs.workers` | 2 | the most jobs running at once |
-| `jobs.instructions`, `jobs.seconds` | 100,000,000; 60 | each job run's limits |
+| `jobs.instructions`, `jobs.seconds`, `jobs.memoryMB` | 100,000,000; 60; 256 | each job run's limits |
 | `jobs.maxAttempts` | 5 | tries before a failing job is dead |
 | `deploy.migrationWaitSeconds` | 30 | how long requests wait while migrations run, before a 503 |
 | `deploy.migrationBudgetSeconds` | 600 | how long one migration may run |
@@ -2425,8 +2426,9 @@ schedule["report"]    = "0 6 1 * *"           // cron's five fields work too
 
 ### Limits
 
-- A job's own budget: 100 million instructions and 60 seconds
-  (`config.jobs.instructions`, `config.jobs.seconds`), more than a request's.
+- A job's own budget: 100 million instructions, 60 seconds and 256 MB of
+  memory (`config.jobs.instructions`, `config.jobs.seconds`,
+  `config.jobs.memoryMB`), more than a request's.
 - At most 2 jobs run at once (`config.jobs.workers`), so jobs can't crowd out
   visitors' requests.
 - At most 100 `enqueue`s per request or job.
@@ -2704,6 +2706,7 @@ you'll usually get an error that names it.
 |---|---|---|
 | Instructions run | 10 million | error |
 | Time, including waiting | 10 seconds | error |
+| Memory the request keeps (strings, lists, maps, `RawData`) | 64 MB | error |
 | Function call depth | 256 | error |
 | One string or list | 16 million characters or items | an error value |
 | Request body | 1 MB, plus a form's declared uploads | 413 |
@@ -2711,15 +2714,19 @@ you'll usually get an error that names it.
 | A session | 64 KB | error; the session isn't saved |
 | A data value or log, or a file | 16 MB | an error value |
 | One `RawData` | 16 MB | an error value |
-| All of a request's `RawData` | 64 MB | an error value |
 | Text given to `markdown()` | 256 KB | an error value |
 
 `wait(seconds)` pauses a request without holding up anyone else, but the time
 counts against its 10 seconds.
 
-**Note:** there's no limit yet on how much memory a single request can use.
-A script that builds enormous strings in a loop can slow the whole server.
-That limit will come; until then, take care with loops that grow data.
+The memory limit counts what your request still holds on to, checked from
+time to time as it runs (so it may briefly go a little over). Temporary
+values you've stopped using don't count, so a loop that builds and discards
+big strings is fine; one that keeps adding to a list until it runs out isn't.
+
+Each built-in call (`sort`, `split` and so on) counts as one instruction,
+however big its input, so a script that spends its time in built-ins is
+stopped by the time limit rather than the instruction limit.
 
 ### Not available
 
@@ -2728,8 +2735,12 @@ Fourfold, since a web request has no use for them or they'd affect other
 requests: `exec`, `env`, `exit`, `input`, `reset`, and `gc.collect`. `file`
 is Fourfold's own, confined to `data/` (see
 [Files in `data/`](#files-in-data-file-and-rawdata)): it has no `open`, no
-current folder (`curdir`, `setdir`), and no `move` or `copy`. The built-in types (`string`, `list`, `map`, ...) can't be
-extended: `string.shout = ...` is an error.
+current folder (`curdir`, `setdir`), and no `move` or `copy`.
+
+You can extend the built-in types (`string.shout = function ...`), as in
+MiniScript anywhere, but only for the request doing it: each request starts
+with the standard `string`, `list`, `map` and the rest. Put such additions in
+a file in `code/lib/` that your pages import.
 
 ---
 

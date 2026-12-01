@@ -196,11 +196,11 @@ Ceilings readServer(const Datum& server, const std::string& file, Problems& prob
     for (const char* group : {"budget", "session", "jobs", "server"}) {
         Section g = ceilings.section(group);
         const std::vector<const char*> keys =
-            std::string(group) == "budget"    ? std::vector<const char*>{"instructions", "seconds"}
+            std::string(group) == "budget"    ? std::vector<const char*>{"instructions", "seconds", "memoryMB"}
             : std::string(group) == "server"
                 ? std::vector<const char*>{"connections", "connectionsPerAddress", "streams", "streamsPerAddress",
                                            "requests"}
-            : std::string(group) == "jobs" ? std::vector<const char*>{"instructions", "seconds", "workers"}
+            : std::string(group) == "jobs" ? std::vector<const char*>{"instructions", "seconds", "memoryMB", "workers"}
                                            : std::vector<const char*>{"capKB", "anonIdleHours", "anonMaxDays",
                                                                       "userIdleDays", "userMaxDays", "anonPerAddress",
                                                                       "anonTotal"};
@@ -411,10 +411,9 @@ void readBudget(Section budget, AppConfig& c, const Ceilings& ceilings, Problems
         limited(budget, "budget", "instructions", static_cast<double>(b.instructions), 1000, 1e12, ceilings, problems));
     double seconds = limited(budget, "budget", "seconds", b.wallClock.count() / 1000.0, 0.1, 3600, ceilings, problems);
     b.wallClock = std::chrono::milliseconds(static_cast<int64_t>(seconds * 1000));
-    if (budget.has("memoryMB")) {
-        budget.raw("memoryMB");
-        budget.error("memoryMB", "isn't supported yet: there's no per-request memory limit in this version");
-    }
+    b.memoryBytes = static_cast<uint64_t>(
+        limited(budget, "budget", "memoryMB", static_cast<double>(b.memoryBytes >> 20), 1, 1e6, ceilings, problems) *
+        1024 * 1024);
     budget.finish();
 }
 
@@ -428,6 +427,8 @@ void readJobs(Section jobs, AppConfig& c, const Ceilings& ceilings, Problems& pr
     j.budget.instructions = static_cast<uint64_t>(get("instructions", static_cast<double>(j.budget.instructions), 1000, 1e12));
     j.budget.wallClock = std::chrono::milliseconds(
         static_cast<int64_t>(get("seconds", j.budget.wallClock.count() / 1000.0, 0.1, 24 * 3600) * 1000));
+    j.budget.memoryBytes =
+        static_cast<uint64_t>(get("memoryMB", static_cast<double>(j.budget.memoryBytes >> 20), 1, 1e6) * 1024 * 1024);
     if (auto attempts = jobs.number("maxAttempts", 1, 100)) j.maxAttempts = static_cast<int>(*attempts);
     if (auto zone = jobs.string("timeZone")) {
         auto loaded = TimeZone::load(*zone);

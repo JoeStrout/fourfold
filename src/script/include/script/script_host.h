@@ -40,19 +40,21 @@ namespace fourfold {
 
 // Per-run limits (overview §2, "Resource budgets"; Arch §1).
 struct ScriptBudget {
-    // Instructions per run, counted in whole slices: MS2 doesn't report how
-    // many instructions a slice actually ran, so a run may stop up to one
-    // slice early (never late).
+    // Instructions per run. A built-in call counts as one, however much
+    // work it does; the wall-clock budget covers that.
     uint64_t instructions = 10'000'000;
     // Wall-clock time per run, including time parked.
     std::chrono::milliseconds wallClock{10'000};
+    // Live memory per run, in MS2's estimated bytes (RawData included),
+    // checked whenever the garbage collector runs (MS2's VM.MemoryLimit).
+    // 0: none.
+    uint64_t memoryBytes = 64ull * 1024 * 1024;
     // The longest string or list that repetition or concatenation may build
     // (MS2's MAX_COLLECTION_SIZE). Process-wide in MS2.
     int maxCollectionSize = 16 * 1024 * 1024;
-    // RawData buffers live outside MS2's heap: the largest one (the same as
-    // the largest file in data/), and all of one run's together.
+    // The largest RawData buffer (the same as the largest file in data/).
+    // All of a run's buffers count toward memoryBytes.
     size_t maxRawDataBytes = 16 * 1024 * 1024;
-    size_t maxRawDataTotal = 64 * 1024 * 1024;
 };
 
 struct ScriptHostOptions {
@@ -60,6 +62,10 @@ struct ScriptHostOptions {
     // Instructions per time slice: how long one VM runs before the next gets
     // a turn.
     uint32_t sliceInstructions = 10'000;
+    // The longest a slice may take: it ends sooner if its instructions
+    // include expensive built-in calls (sort, split). It can still overrun
+    // by one call, which can't be interrupted. 0: no time limit.
+    double sliceSeconds = 0.005;
     // Threads for work that would block the script thread.
     size_t workerThreads = 4;
     // Threads for work that waits on other servers (outbound HTTP, mail),

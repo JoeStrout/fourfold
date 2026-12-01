@@ -34,7 +34,7 @@ IntrinsicResult startWork(Context& ctx, Run& run, std::function<AsyncResult()> w
     uint64_t id = run.id;
     host->park(run);
     host->workers->submit([host, id, work = std::move(work)] { host->complete(id, work()); });
-    ctx.vm.yielding = true;
+    ctx.vm.RequestYield();
     return IntrinsicResult(Value(kWorking), false);
 }
 
@@ -43,7 +43,7 @@ IntrinsicResult startNetworkWork(Context& ctx, Run& run, std::function<AsyncResu
     uint64_t id = run.id;
     host->park(run);
     host->network->submit([host, id, work = std::move(work)] { host->complete(id, work()); });
-    ctx.vm.yielding = true;
+    ctx.vm.RequestYield();
     return IntrinsicResult(Value(kWorking), false);
 }
 
@@ -60,7 +60,7 @@ IntrinsicResult startLockedWork(Context& ctx, Run& run, DataFiles* data, std::st
                                   host->complete(id, std::move(r));
                               });
                           });
-    ctx.vm.yielding = true;
+    ctx.vm.RequestYield();
     return IntrinsicResult(Value(kWorking), false);
 }
 

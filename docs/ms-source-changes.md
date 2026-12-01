@@ -8,11 +8,11 @@ File references are to MS2's C# sources (`cs/`), which the C++ in `generated/` i
 
 | # | Change | Issue | Priority | Workaround today |
 |---|---|---|---|---|
-| 1 | Per-VM memory accounting and limit | [#33](https://github.com/JoeStrout/miniscript2/issues/33) | **High** (M5 shipped `fourfold serve` without it) | None adequate |
+| 1 | Per-VM memory accounting and limit | [#33](https://github.com/JoeStrout/miniscript2/issues/33) | **Done** (adopted in M11.3) | - |
 | 2 | An async-safe "call this function with these arguments" for intrinsics | [#34](https://github.com/JoeStrout/miniscript2/issues/34) | High (`data.update` uses the workaround) | A stub that reads two globals |
-| 3 | `Run` reports the instructions it executed | [#35](https://github.com/JoeStrout/miniscript2/issues/35) | High | Count whole slices |
-| 4 | Intrinsics can charge extra instructions | [#36](https://github.com/JoeStrout/miniscript2/issues/36) | Medium | None |
-| 5 | Built-in type maps per VM (or copy-on-write) | [#37](https://github.com/JoeStrout/miniscript2/issues/37) | Medium | Frozen for everyone |
+| 3 | `Run` reports the instructions it executed | [#35](https://github.com/JoeStrout/miniscript2/issues/35) | **Done** (adopted in M11.3) | - |
+| 4 | Intrinsics can charge extra instructions | [#36](https://github.com/JoeStrout/miniscript2/issues/36) | **Closed** another way: a time limit per slice (adopted in M11.3) | - |
+| 5 | Built-in type maps per VM (or copy-on-write) | [#37](https://github.com/JoeStrout/miniscript2/issues/37) | **Done** (adopted in M11.3) | - |
 | 6 | Intrinsic sets per VM | [#38](https://github.com/JoeStrout/miniscript2/issues/38) | Medium (M6) | Process-wide replacement, plus checks inside each intrinsic |
 | 7 | Cheaper, configurable VM construction | [#39](https://github.com/JoeStrout/miniscript2/issues/39) | Medium | None needed yet |
 | 8 | Binary-safe strings (NUL bytes) | [#40](https://github.com/JoeStrout/miniscript2/issues/40) | Medium (M7, M9) | NUL becomes U+FFFD |
@@ -24,12 +24,15 @@ File references are to MS2's C# sources (`cs/`), which the C++ in `generated/` i
 | 14 | Bytecode serialization | [#46](https://github.com/JoeStrout/miniscript2/issues/46) | Low (M5: not needed for v1) | Compile only the requested page |
 | 15 | A GC per thread | [#47](https://github.com/JoeStrout/miniscript2/issues/47) | Later (M11) | Several processes |
 | 16 | Resumable compiling (one file in slices) | [#48](https://github.com/JoeStrout/miniscript2/issues/48) | Low | Compile a file at a time |
+| 17 | A handle's byte count can change | (with [#33](https://github.com/JoeStrout/miniscript2/issues/33)) | **Done** (adopted in M11.3) | - |
 
 ---
 
 ## 1. Per-VM memory accounting and limit
 
 *MS2 issue: [#33](https://github.com/JoeStrout/miniscript2/issues/33)*
+
+**Done** (MS2 `9f29d92`), as live bytes rather than bytes allocated: `vm.MemoryLimit` (or `Interpreter.MemoryLimit`), measured at each GC, which `vm.Run` may now run mid-slice; host data counts through `NewHandle(ptr, finalizer, bytes)`. **Adopted in M11.3:** `budget.memoryMB` and `jobs.memoryMB` (64 and 256 MB by default) set each run's limit, going over is a budget error, RawData's handles carry their sizes (see #17), the per-request RawData total is gone, and Fourfold's intrinsics yield with `vm.RequestYield()`. The notes below are as first written.
 
 **Problem.** The GC counts objects, not bytes, and doesn't know which VM allocated what. Within its instruction budget, one request can allocate far more memory than the machine has. In M2's measurement, a loop keeping 1 MB strings reached about 7.6 GB before the 10-second wall-clock budget stopped it. `Value.MAX_COLLECTION_SIZE` limits the size of one string or list, not how many a script keeps.
 
@@ -77,6 +80,8 @@ File references are to MS2's C# sources (`cs/`), which the C++ in `generated/` i
 
 *MS2 issue: [#35](https://github.com/JoeStrout/miniscript2/issues/35)*
 
+**Done** (MS2 `9f29d92`): `vm.CyclesExecuted`, the total since `Reset`. **Adopted in M11.3:** each slice is charged the difference across its `Run`.
+
 **Problem.** `VM.Run(maxCycles)` stops after at most `maxCycles` instructions, but also earlier, on a yield, a pending intrinsic, or the end of the program. It doesn't say how many it actually ran.
 
 **Suggested shape.** Return the count, or keep a running total on the VM (`vm.CyclesExecuted`).
@@ -92,6 +97,8 @@ File references are to MS2's C# sources (`cs/`), which the C++ in `generated/` i
 
 *MS2 issue: [#36](https://github.com/JoeStrout/miniscript2/issues/36)*
 
+**Closed another way** (MS2 `4e6f7b1`): `vm.Run(maxCycles, maxSeconds)` ends a slice on time, however expensive its built-in calls, so they can't hold the script thread; intrinsics still count one instruction each. **Adopted in M11.3:** slices end after 5 ms (`ScriptHostOptions::sliceSeconds`). A script that does most of its work inside built-ins is limited by its wall-clock budget, as before, but that budget is now enforced promptly.
+
 **Problem.** Every intrinsic call costs one instruction, however much work it does: `sort` on a large list, `split`, `replace`, string repetition.
 
 **Suggested shape.** `ctx.vm.ChargeCycles(n)` for an intrinsic to add to the current run's count (and so to its slice), in proportion to its work. Built-ins with work that grows with their input would call it. Fourfold's own intrinsics could too.
@@ -103,6 +110,8 @@ File references are to MS2's C# sources (`cs/`), which the C++ in `generated/` i
 ## 5. Built-in type maps per VM
 
 *MS2 issue: [#37](https://github.com/JoeStrout/miniscript2/issues/37)*
+
+**Done** (MS2 `b3ba80e`): each program gets its own copies of the type maps. **Adopted in M11.3** (needed to build against current MS2): scripts may extend built-in types again, each request for itself; `intrinsics` is built per VM, so Fourfold no longer builds it at startup.
 
 **Problem.** The `string`, `list`, `map`, `number`, `funcRef` and `error` type maps are process-wide and writable by design (`notes/FROZEN_VALUES.md`). In a server, a script that adds `string.shout` changes the behavior of every other request running at the same time, and of every later one.
 
@@ -275,3 +284,17 @@ M2 measured about 0.1 ms per fresh VM, most of it here.
 **Workaround today.** One file per step. Only very large files are a problem, and in dev mode only for the developer who saved one.
 
 **Benefit.** A request's worst delay during a compile no longer depends on the largest file in the app.
+
+## 17. A handle's byte count can change
+
+*MS2 issue: none; found in M11.3 and added under [#33](https://github.com/JoeStrout/miniscript2/issues/33)*
+
+**Done** (MS2 `99c7af7`): `GCManager.SetHandleBytes(handle, bytes)`, as suggested below. **Adopted in M11.3:** RawData's `resize` calls it.
+
+**Problem.** `NewHandle(ptr, finalizer, bytes)` fixes the handle's byte count when it's made, but the host data behind a handle can grow. A RawData buffer is made empty by `new RawData` and grown by `resize`; counted at its first size, a script could keep any number of large buffers without touching its memory limit.
+
+**Suggested shape.** `GCManager.SetHandleBytes(handle, bytes)`: sets the handle's `Bytes`, and notes the growth (if any) with `NoteAlloc`, so a collection, and the VM's limit check, comes when due.
+
+**Workaround today.** None was adequate: replacing the handle on each `resize`.
+
+**Benefit.** Fourfold's RawData counts toward memory limits however it's grown, while keeping its one handle. (Command-line MiniScript's RawData makes a new handle on each `resize`, so it doesn't need this, but could use it to keep its handle too.)

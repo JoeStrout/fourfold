@@ -1425,7 +1425,7 @@ config.session = {"capKB": 64, "anonIdleHours": 24, "userIdleDays": 14}
 config.db = {"url": "postgres://db.internal/guestbook", "passwordSecret": "dbPassword"}
 ```
 
-*As built in M6:* the email settings are `config.mail` (`transport`, `from`, `smtpHost`, `smtpUser`, `passwordSecret`, or Postmark's `postmarkTokenSecret`); `budget.memoryMB` is refused until there's a memory limit (R4); unknown settings are errors. The full list is in the [user guide](../user/user_guide.md#configuration-privateconfig).
+*As built in M6:* the email settings are `config.mail` (`transport`, `from`, `smtpHost`, `smtpUser`, `passwordSecret`, or Postmark's `postmarkTokenSecret`); `budget.memoryMB` was refused until M11.3 brought the memory limit (R4); unknown settings are errors. The full list is in the [user guide](../user/user_guide.md#configuration-privateconfig).
 
 ### Secrets: a separate file
 

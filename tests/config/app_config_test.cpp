@@ -73,7 +73,8 @@ TEST_CASE("config: app.ms settings") {
     f.write("app.ms",
             "config = {}\n"
             "config.domain = \"Club.Example.com\"\n"
-            "config.budget = {\"instructions\": 5000000, \"seconds\": 2.5}\n"
+            "config.budget = {\"instructions\": 5000000, \"seconds\": 2.5, \"memoryMB\": 32}\n"
+            "config.jobs = {\"memoryMB\": 512}\n"
             "config.session = {\"capKB\": 32, \"userIdleDays\": 7}\n"
             "config.auth = {\"admins\": [\"Joe@Example.com\"], \"signUp\": \"closed\", \"linkMinutes\": 10}\n"
             "config.mail = {\"transport\": \"smtp\", \"from\": \"Club <noreply@example.com>\",\n"
@@ -84,6 +85,8 @@ TEST_CASE("config: app.ms settings") {
     CHECK_EQ(c.site.domain, "club.example.com");
     CHECK_EQ(c.budget.instructions, 5'000'000u);
     CHECK_EQ(c.budget.wallClock.count(), 2500);
+    CHECK_EQ(c.budget.memoryBytes, 32ull * 1024 * 1024);
+    CHECK_EQ(c.jobs.budget.memoryBytes, 512ull * 1024 * 1024);
     CHECK_EQ(c.session.maxBytes, 32u * 1024);
     CHECK_EQ(c.session.signedInIdle, std::chrono::hours(24 * 7));
     CHECK_EQ(c.session.signedInLimit, std::chrono::hours(24 * 30));
@@ -110,7 +113,7 @@ TEST_CASE("config: mistakes are errors, with the file named") {
     check("config = {\"auth\": {\"admin\": []}}\n", "unknown setting config.auth.admin");
     check("config = {\"domain\": \"https://x.com\"}\n", "config.domain must be a host name");
     check("config = {\"budget\": {\"seconds\": -1}}\n", "config.budget.seconds must be a number from");
-    check("config = {\"budget\": {\"memoryMB\": 64}}\n", "isn't supported yet");
+    check("config = {\"budget\": {\"memoryMB\": 0}}\n", "config.budget.memoryMB must be a number from");
     check("config = {\"auth\": {\"signUp\": \"maybe\"}}\n", "must be \"open\" or \"closed\"");
     check("config = {\"auth\": {\"admins\": [\"not an email\"]}}\n", "isn't an email address");
     check("config = {\"auth\": {\"methods\": [\"password\"]}}\n", "the only sign-in method");
@@ -147,17 +150,21 @@ TEST_CASE("config: the server's ceilings only lower values") {
     Fixture f;
     f.write("app.ms", "config = {\"budget\": {\"instructions\": 50000000, \"seconds\": 1}, \"session\": {\"capKB\": 32}}\n");
     ConfigLoad load = f.load(ConfigMode::Dev,
-                             "server = {\"ceilings\": {\"budget\": {\"instructions\": 20000000, \"seconds\": 5},"
+                             "server = {\"ceilings\": {\"budget\": {\"instructions\": 20000000, \"seconds\": 5, \"memoryMB\": 48},"
+                             " \"jobs\": {\"memoryMB\": 100},"
                              " \"session\": {\"capKB\": 16, \"anonTotal\": 500}}}\n");
     REQUIRE_MESSAGE(load.ok(), all(load));
     CHECK_EQ(load.config->budget.instructions, 20'000'000u);   // lowered, with a warning
     CHECK_EQ(load.config->budget.wallClock.count(), 1000);     // under the ceiling: as set
     CHECK_EQ(load.config->session.maxBytes, 16u * 1024);
     CHECK_EQ(load.config->session.maxAnonymous, 500u);         // the default, lowered quietly
+    CHECK_EQ(load.config->budget.memoryBytes, 48ull * 1024 * 1024);        // the default (64), lowered quietly
+    CHECK_EQ(load.config->jobs.budget.memoryBytes, 100ull * 1024 * 1024);  // the default (256), lowered quietly
     std::string s = all(load);
     CHECK(contains(s, "warning: config.budget.instructions is 50000000, over the server's ceiling of 20000000"));
     CHECK(contains(s, "config.session.capKB is 32"));
     CHECK_FALSE(contains(s, "anonTotal"));
+    CHECK_FALSE(contains(s, "memoryMB"));
 
     ConfigLoad bad = f.load(ConfigMode::Dev, "server = {\"ceilings\": {\"budget\": {\"instructionz\": 1}}}\n");
     CHECK_FALSE(bad.ok());

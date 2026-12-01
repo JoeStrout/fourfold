@@ -20,7 +20,7 @@ The risks most likely to change the design, and where each is retired:
 | R1 | A fresh VM per request is too slow (load the compiled app, build `req`, run the file's top level, call the handler) | Rethinking the §2 execution model, e.g. VM reuse with reset | M2 |
 | R2 | Interleaving many VMs on one script thread, with parked VMs for I/O, doesn't work cleanly with MS2's not-done intrinsics, or nests badly (an intrinsic calling back into script) | Redesigning `ScriptHost` and every async intrinsic | M2 |
 | R3 | MS2 can't enforce an instruction budget, or remove compiling intrinsics, without deep changes | Changes to MS2; the sandbox claims of §1 | M2 |
-| R4 | Per-VM memory budgets aren't feasible with a shared GC | The process model (several processes, restarted on overrun) | M2 (decision); deferred in M11 |
+| R4 | Per-VM memory budgets aren't feasible with a shared GC | The process model (several processes, restarted on overrun) | M2 (decision); deferred in M11; retired in M11.3 |
 | R5 | Compiling (which needs MS2) can't share the script thread without stalling requests; bytecode can't be kept per generation and released safely | Where the compiler runs; bytecode serialization; ownership of compiled apps | M3 |
 | R6 | The contextual template parser (Go `html/template`-style) is harder in practice than on paper, or too strict for real templates | Template syntax and rules (§4) | M4 |
 | R7 | Session locks and file locks as scheduler waits are awkward, or SQLite-backed state is too slow for every request | Session design (§2), the "all cross-request state in files" rule | M5 |
@@ -443,6 +443,25 @@ Static files, for all types:
 **Exit criteria:** a copy of miniscript.org's main site runs as a Fourfold app on the test VPS: the Mini Micro and RoboReindeer web builds play, the RSS feed reads in a feed reader, every download completes and resumes after interruption (through `front`), a second visit sends `304`s for the big files, `/tryit/{code}` reaches the Try-It page with the code, `/wiki/...` lands on the wiki page, and the favicons show. The engine's memory stays flat while several large downloads run at once.
 
 **Outcome (2026-11-14):** met on the test VPS with a copy of miniscript.org's main site behind `front`: the web builds play, the feed reads, all 717 static files arrive intact and resume, big files get `304`s, the share links, wiki redirects and favicons work, and 8 concurrent large downloads grew the engine by 0.5 MB. Details in [m11.2-results.md](m11.2-results.md).
+
+---
+
+## M11.3 — Exact budgets and a memory limit per request
+
+**Goal:** adopt MiniScript 2's fixes for MS2 #33 (per-VM memory accounting and limit), #35 (`vm.CyclesExecuted`) and #36 (a wall-clock limit on `vm.Run`), retiring R4.
+
+**Decisions (2026-12-01, with the user):**
+- **A memory limit per run:** `budget.memoryMB` (default 64) for requests and the compile-time runs, and `jobs.memoryMB` (default 256) for jobs; both may be capped by server ceilings. Going over is a budget error, like the instruction budget. `MemoryMax=` stays, as a backstop for the whole process.
+- **Instruction budgets count exactly** what each slice ran, not whole slices.
+- **A slice also ends after 5 ms**, so a slice of expensive built-in calls (`sort`, `split`) can't hold the script thread. Normal slices end on their instruction count long before that.
+- **RawData counts toward the memory limit:** each buffer's handle carries its size, kept current on `resize` without making a new handle (an MS2 addition, `GCManager.SetHandleBytes`). The per-request RawData total (64 MB) goes; the per-buffer cap stays.
+- **Intrinsics yield with `vm.RequestYield()`**, never by setting `yielding`, since `Run` can now stop mid-slice to collect garbage.
+
+**Scope:** the above; the user and admin guides' limits, config and known-gaps sections; `ms-source-changes.md`.
+
+**Exit criteria:** a request that keeps growing data stops with a memory-budget error while concurrent requests carry on; one that makes plenty of garbage but stays under its limit succeeds; instruction budgets stop at the exact count; a slice of large sorts gives up the thread on time; no measurable slowdown in `bench_script`.
+
+**Outcome (2026-12-01):** met, by the tests and `bench_script` (no change in per-run cost). Building against current MS2 also brought in #37: scripts may extend built-in types again, each request for itself. Details in [m11.3-results.md](m11.3-results.md).
 
 ---
 

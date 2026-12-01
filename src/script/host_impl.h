@@ -19,8 +19,6 @@
 
 namespace fourfold {
 
-struct RawBudget;
-
 // What work done off the script thread for an intrinsic brings back: plain
 // data, turned into a MiniScript value when the intrinsic resumes.
 struct AsyncResult {
@@ -70,8 +68,6 @@ struct Run {
     std::map<std::string, LockService::Ticket> dataLocks;
     // The names of the data.update calls in progress, innermost last.
     std::vector<RelPath> updates;
-    // What this run's RawData buffers hold (made on first use).
-    std::shared_ptr<RawBudget> rawBudget;
     // The engine's part of the session (request runs with a session), and
     // whether formState() or reshow() changed it.
     Datum engineSession = Datum::map({});
@@ -82,7 +78,7 @@ struct Run {
     std::function<void(Run&, const HandlerOutcome&)> discovered;
 
     MiniScript::Interpreter interp;
-    uint64_t instructions = 0;   // counted in whole slices (see ScriptBudget)
+    uint64_t instructions = 0;   // executed so far, in all phases
     uint64_t instructionLimit = 0;   // if set, instead of the budget's (Data runs)
     bool parked = false;         // waiting on a timer or a worker; not runnable
 

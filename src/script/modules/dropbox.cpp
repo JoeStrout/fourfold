@@ -48,7 +48,7 @@ void addDropbox() {
             if (Status s = dropbox->append(path, line); !s) r.error = s.error();
             host->complete(id, std::move(r));
         });
-        ctx.vm.yielding = true;
+        ctx.vm.RequestYield();
         return IntrinsicResult(Value::one, false);
     });
     addModule("dropbox", {{"write", write}});

@@ -307,7 +307,7 @@ Intrinsic makeUpdate() {
                         host->complete(id, std::move(r));
                     });
                 });
-            ctx.vm.yielding = true;
+            ctx.vm.RequestYield();
             return IntrinsicResult(Value(kWorking), false);
         }
 
@@ -363,7 +363,7 @@ Intrinsic makeUpdate() {
                 else r.value = v;
                 host->complete(id, std::move(r));
             });
-            ctx.vm.yielding = true;
+            ctx.vm.RequestYield();
             return IntrinsicResult(Value(kWriting), false);
         }
 

@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <unordered_set>
 
 #include "../bridge.h"
@@ -21,7 +22,6 @@ namespace {
 
 struct RawBuffer {
     std::string bytes;
-    std::shared_ptr<RawBudget> budget;
 };
 
 Value g_class;   // the frozen class map, rooted for the life of the process
@@ -35,47 +35,37 @@ std::unordered_set<const RawBuffer*>& liveBuffers() {
 void finalizeBuffer(void* p) {
     auto* b = static_cast<RawBuffer*>(p);
     liveBuffers().erase(b);
-    b->budget->used -= b->bytes.size();
     delete b;
 }
 
 Value handleKey() { return Value(String("_handle")); }
 
-RawBuffer* bufferOf(Value instance) {
+// The instance's buffer, if it has one, and (if `handle` is given) the
+// handle that holds it.
+RawBuffer* bufferOf(Value instance, Value* handle = nullptr) {
     if (!instance.IsMap()) return nullptr;
     Value h;
     if (!instance.TryGet(handleKey(), &h) || !h.IsHandle()) return nullptr;
     auto* b = static_cast<RawBuffer*>(h.HandlePtr());
-    return liveBuffers().count(b) ? b : nullptr;
+    if (!liveBuffers().count(b)) return nullptr;
+    if (handle) *handle = h;
+    return b;
 }
 
-std::shared_ptr<RawBudget> budgetOf(Run& run) {
-    if (!run.rawBudget) {
-        run.rawBudget = std::make_shared<RawBudget>();
-        run.rawBudget->maxBuffer = run.host->options.budget.maxRawDataBytes;
-        run.rawBudget->maxTotal = run.host->options.budget.maxRawDataTotal;
-    }
-    return run.rawBudget;
+// Null if a buffer may be this big, or else the error.
+std::optional<std::string> tooBig(Run& run, size_t size) {
+    size_t max = run.host->options.budget.maxRawDataBytes;
+    if (size <= max) return std::nullopt;
+    return "RawData can't be over " + std::to_string(max) + " bytes";
 }
 
-// Room for `more` bytes in the budget, or an error message. A full budget
-// may be only garbage not yet collected, so that's tried once first.
-std::optional<std::string> makeRoom(RawBudget& budget, size_t newSize, size_t more) {
-    if (newSize > budget.maxBuffer) {
-        return "RawData can't be over " + std::to_string(budget.maxBuffer) + " bytes";
-    }
-    if (budget.used + more > budget.maxTotal) MiniScript::GCManager::CollectGarbage();
-    if (budget.used + more > budget.maxTotal) {
-        return "a request's RawData can't total over " + std::to_string(budget.maxTotal) + " bytes";
-    }
-    return std::nullopt;
-}
-
-Value newHandle(std::string bytes, std::shared_ptr<RawBudget> budget) {
-    budget->used += bytes.size();
-    auto* b = new RawBuffer{std::move(bytes), std::move(budget)};
+// A handle to a new buffer, its bytes counted toward the run's memory
+// (MS2's handle bytes).
+Value newHandle(std::string bytes) {
+    auto size = static_cast<int64_t>(bytes.size());
+    auto* b = new RawBuffer{std::move(bytes)};
     liveBuffers().insert(b);
-    return Value::NewHandle(b, finalizeBuffer);
+    return Value::NewHandle(b, finalizeBuffer, size);
 }
 
 Value newInstance(Value handle) {
@@ -96,18 +86,15 @@ IntrinsicResult resize(Context& ctx, Value self, Value size) {
     size_t newSize = n < 0 ? 0 : n > 1e15 ? static_cast<size_t>(1e15) : static_cast<size_t>(n);
     Run* run = Run::of(ctx);
     if (!run) return intrinsicError("RawData isn't available here");
-    RawBuffer* b = bufferOf(self);
-    std::shared_ptr<RawBudget> budget = b ? b->budget : budgetOf(*run);
-    size_t oldSize = b ? b->bytes.size() : 0;
-    size_t more = newSize > oldSize ? newSize - oldSize : 0;
-    if (auto why = makeRoom(*budget, newSize, more)) return intrinsicError(*why);
-    if (b) {
-        budget->used = budget->used - oldSize + newSize;
+    if (auto why = tooBig(*run, newSize)) return intrinsicError(*why);
+    Value handle;
+    if (RawBuffer* b = bufferOf(self, &handle)) {
         b->bytes.resize(newSize, '\0');
+        MiniScript::GCManager::SetHandleBytes(handle, static_cast<int64_t>(newSize));
         return IntrinsicResult::Null;
     }
     if (self.IsFrozen()) return intrinsicError("this RawData is frozen");
-    self.MapSet(handleKey(), newHandle(std::string(newSize, '\0'), budget));
+    self.MapSet(handleKey(), newHandle(std::string(newSize, '\0')));
     return IntrinsicResult::Null;
 }
 
@@ -309,11 +296,10 @@ Intrinsic makeSetUtf8() {
 }  // namespace
 
 Value newRawData(Run& run, std::string bytes) {
-    std::shared_ptr<RawBudget> budget = budgetOf(run);
-    if (auto why = makeRoom(*budget, bytes.size(), bytes.size())) {
+    if (auto why = tooBig(run, bytes.size())) {
         return MiniScript::ErrorTypes::RuntimeError(String(why->data(), why->size()));
     }
-    return newInstance(newHandle(std::move(bytes), budget));
+    return newInstance(newHandle(std::move(bytes)));
 }
 
 const std::string* rawDataBytes(Value v) {

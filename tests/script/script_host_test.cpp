@@ -434,18 +434,29 @@ TEST_CASE("ScriptHost: each request starts fresh") {
     CHECK_EQ(s.call("pages/c.ms", "get.bump").body, "1");
 }
 
-TEST_CASE("ScriptHost: shared built-in types can't be changed") {
+TEST_CASE("ScriptHost: a request's changes to built-in types are its own") {
+    // Each run has its own copies of string, list and the rest (MS2 #37), so
+    // a method one request adds is gone for the next.
     Scripts s;
     s.write("pages/e.ms",
-            "get.patch = function(req)\n  string.shout = function\n    return self.upper\n  end function\n"
-            "  return \"patched\"\nend function\n"
-            "get.listPatch = function(req)\n  list.evil = 1\n  return \"patched\"\nend function\n"
-            "get.use = function(req)\n  return \"hi\".upper\nend function\n");
+            "get.patch = function(req)\n  string.shout = function\n    return self.upper + \"!\"\n  end function\n"
+            "  list.evil = 1\n  return \"hi\".shout + [].evil\nend function\n"
+            "get.use = function(req)\n  return str([\"hi\".upper, string.hasIndex(\"shout\"), list.hasIndex(\"evil\")])\n"
+            "end function\n");
     s.compile();
     REQUIRE_MESSAGE(s.compiled.bundle, s.diagnostics());
-    CHECK(s.call("pages/e.ms", "get.patch").kind == HandlerOutcome::Kind::Error);
-    CHECK(s.call("pages/e.ms", "get.listPatch").kind == HandlerOutcome::Kind::Error);
-    CHECK_EQ(s.call("pages/e.ms", "get.use").body, "HI");
+    HandlerOutcome o = s.call("pages/e.ms", "get.patch");
+    CHECK_MESSAGE(o.body == "HI!1", describe(o));
+    o = s.call("pages/e.ms", "get.use");
+    CHECK_MESSAGE(o.body == "[\"HI\", 0, 0]", describe(o));
+
+    // Made in an imported file, as the user guide suggests.
+    s.write("lib/shouting.ms", "string.shout = function\n  return self.upper + \"!\"\nend function\n");
+    s.write("pages/i.ms", "get.x = function(req)\n  import \"shouting\"\n  return \"hi\".shout\nend function\n");
+    s.compile();
+    REQUIRE_MESSAGE(s.compiled.bundle, s.diagnostics());
+    o = s.call("pages/i.ms", "get.x");
+    CHECK_MESSAGE(o.body == "HI!", describe(o));
 }
 
 TEST_CASE("ScriptHost: built-ins that don't belong in a request are disabled") {
@@ -546,6 +557,75 @@ TEST_CASE("ScriptHost: the wall-clock budget includes time parked") {
     CHECK(contains(o.error.message, "time budget"));
 }
 
+TEST_CASE("ScriptHost: a run is charged the instructions it ran, not whole slices") {
+    // 100 waits end 100 slices early; charged whole slices, that would be
+    // 1,000,000 instructions (M11.3).
+    ScriptHostOptions options = Scripts::testOptions();
+    options.budget.instructions = 50'000;
+    Scripts s(options);
+    HandlerOutcome o = s.render(
+        "render = function(req)\n  for i in range(1, 100)\n    wait 0.001\n  end for\n  return {}\nend function\n");
+    CHECK_MESSAGE(o.kind != HandlerOutcome::Kind::Error, describe(o));
+}
+
+TEST_CASE("ScriptHost: a slice of expensive built-in calls gives up the thread on time") {
+    // Each instruction here is a long sort, so a slice of 10,000 of them
+    // would hold the thread for minutes without the slice's time limit.
+    Scripts s;
+    s.write("pages/b.ms",
+            "get.sorts = function(req)\n  l = range(1, 300000)\n  while true\n    l.shuffle\n    l.sort\n"
+            "  end while\nend function\n"
+            "get.quick = function(req)\n  return \"quick\"\nend function\n");
+    s.compile();
+    REQUIRE_MESSAGE(s.compiled.bundle, s.diagnostics());
+    auto sorts = s.start("pages/b.ms", "get.sorts");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    auto t0 = SteadyClock::now();
+    CHECK_EQ(s.call("pages/b.ms", "get.quick").body, "quick");
+    CHECK(SteadyClock::now() - t0 < std::chrono::milliseconds(500));
+    // It ends at its wall-clock budget (3 s), not long after.
+    REQUIRE(sorts.wait_for(std::chrono::seconds(6)) == std::future_status::ready);
+    HandlerOutcome o = sorts.get();
+    REQUIRE(o.kind == HandlerOutcome::Kind::Error);
+    CHECK(contains(o.error.message, "time budget"));
+}
+
+TEST_CASE("ScriptHost: a run that keeps too much memory ends in an error, while other requests are served") {
+    ScriptHostOptions options = Scripts::testOptions();
+    options.budget.memoryBytes = 8 * 1024 * 1024;
+    Scripts s(options);
+    s.write("pages/m.ms",
+            "get.hog = function(req)\n  keep = []\n  while true\n    keep.push \"x\" * 100000 + len(keep)\n"
+            "  end while\nend function\n"
+            "get.churn = function(req)\n  for i in range(1, 1000)\n    s = \"x\" * 100000 + i\n  end for\n"
+            "  return \"ok\"\nend function\n"
+            "get.quick = function(req)\n  return \"quick\"\nend function\n");
+    s.compile();
+    REQUIRE_MESSAGE(s.compiled.bundle, s.diagnostics());
+    auto hog = s.start("pages/m.ms", "get.hog");
+    CHECK_EQ(s.call("pages/m.ms", "get.quick").body, "quick");
+    REQUIRE(hog.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    HandlerOutcome o = hog.get();
+    REQUIRE(o.kind == HandlerOutcome::Kind::Error);
+    CHECK_MESSAGE(contains(o.error.message, "memory budget (8 MB)"), o.error.message);
+    // About 100 MB of garbage, but never more than one string kept: fine.
+    o = s.call("pages/m.ms", "get.churn");
+    CHECK_MESSAGE(o.body == "ok", describe(o));
+}
+
+TEST_CASE("ScriptHost: the memory limit holds in each phase of a run") {
+    // The top level runs, then vm.Reset starts the handler; the limit must
+    // survive that.
+    ScriptHostOptions options = Scripts::testOptions();
+    options.budget.memoryBytes = 8 * 1024 * 1024;
+    Scripts s(options);
+    HandlerOutcome o = s.render(
+        "render = function(req)\n  keep = []\n  while true\n    keep.push \"x\" * 100000 + len(keep)\n"
+        "  end while\nend function\n");
+    REQUIRE(o.kind == HandlerOutcome::Kind::Error);
+    CHECK_MESSAGE(contains(o.error.message, "memory budget"), o.error.message);
+}
+
 // --- Parking (R2) ---
 
 TEST_CASE("ScriptHost: wait parks the VM instead of blocking the thread") {
@@ -569,11 +649,14 @@ TEST_CASE("ScriptHost: wait parks the VM instead of blocking the thread") {
 
 TEST_CASE("ScriptHost: many VMs parked on the worker pool, and the thread stays responsive") {
     ScriptHostOptions options = Scripts::testOptions();
-    options.workerThreads = 64;
+    options.workerThreads = 250;
     options.budget.wallClock = std::chrono::seconds(20);
     Scripts s(options);
+    // Each waits 0.5 s: much longer than the script thread takes to start
+    // all 1,000 (about 0.4 s in a debug build), so they're still parked
+    // when it's done.
     s.write("pages/p.ms",
-            "get.slow = function(req)\n  return _testSlowWork(100, \"done\")\nend function\n"
+            "get.slow = function(req)\n  return _testSlowWork(500, \"done\")\nend function\n"
             "get.quick = function(req)\n  return \"quick\"\nend function\n");
     s.compile();
     REQUIRE_MESSAGE(s.compiled.bundle, s.diagnostics());

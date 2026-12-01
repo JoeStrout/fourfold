@@ -114,7 +114,7 @@ void writeApp(const TempDir& dir) {
                   "    out.push r.resize(16 * 1024 * 1024 + 1)\n"
                   "    out.push r.len\n"
                   "    keep = []\n"
-                  "    for i in range(1, 5)\n"
+                  "    for i in range(1, 3)\n"
                   "        b = new RawData\n"
                   "        out.push b.resize(15000000)\n"
                   "        keep.push b\n"
@@ -126,6 +126,23 @@ void writeApp(const TempDir& dir) {
                   "    end for\n"
                   "    out.push b.len\n"
                   "    return show(out)\n"
+                  "end function\n"
+                  "get.hog = function(req)\n"
+                  "    keep = []\n"
+                  "    while true\n"
+                  "        b = new RawData\n"
+                  "        b.resize 15000000\n"
+                  "        keep.push b\n"
+                  "    end while\n"
+                  "end function\n"
+                  "get.grow = function(req)\n"
+                  "    keep = []\n"
+                  "    while true\n"
+                  "        b = new RawData\n"
+                  "        b.resize 1000\n"
+                  "        b.resize 15000000\n"
+                  "        keep.push b\n"
+                  "    end while\n"
                   "end function\n"
                   "get.forged = function(req)\n"
                   "    out = []\n"
@@ -258,11 +275,17 @@ TEST_CASE("File: RawData's limits, and forged handles") {
     Browser b(s.port());
     std::string limits = bodyOf(b.get("/f/limits"));
     INFO(limits);
-    // One buffer over 16 MB; four of 15 MB fit in 64 MB, the fifth doesn't;
-    // buffers no longer used are collected to make room.
-    CHECK_EQ(limits,
-             "[\"error: RawData can't be over 16777216 bytes\",0,null,null,null,null,"
-             "\"error: a request's RawData can't total over 67108864 bytes\",15000000]");
+    // One buffer over 16 MB; three of 15 MB fit in the 64 MB memory budget,
+    // and buffers no longer used are garbage, which doesn't count.
+    CHECK_EQ(limits, "[\"error: RawData can't be over 16777216 bytes\",0,null,null,null,15000000]");
+    // Keeping them does count, whether a buffer is made at its size or grown
+    // to it (M11.3).
+    for (const char* path : {"/f/hog", "/f/grow"}) {
+        CAPTURE(std::string(path));
+        std::string hog = b.get(path);
+        CHECK(contains(hog, "500 Internal Server Error"));
+        CHECK(contains(hog, "memory budget"));
+    }
     std::string forged = bodyOf(b.get("/f/forged"));
     INFO(forged);
     CHECK_EQ(forged,

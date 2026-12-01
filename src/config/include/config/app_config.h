@@ -125,6 +125,7 @@ struct JobsConfig {
         ScriptBudget b;
         b.instructions = 100'000'000;
         b.wallClock = std::chrono::milliseconds(60'000);
+        b.memoryBytes = 256ull * 1024 * 1024;
         return b;
     }();
     // Attempts before a failing job is dead.

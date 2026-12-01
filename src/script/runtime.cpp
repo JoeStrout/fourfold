@@ -222,7 +222,7 @@ void replaceWait() {
         host->park(*run);
         host->loop->addTimer(std::chrono::milliseconds(static_cast<int64_t>(seconds * 1000)),
                              [host, id] { host->resume(id); });
-        ctx.vm.yielding = true;
+        ctx.vm.RequestYield();
         return IntrinsicResult(Value::one, false);
     });
 }
@@ -258,7 +258,7 @@ void addTestSlowWork() {
             std::this_thread::sleep_for(delay);
             host->loop->post([host, id] { host->resume(id); });
         });
-        ctx.vm.yielding = true;
+        ctx.vm.RequestYield();
         return IntrinsicResult(Value::one, false);
     });
 }
@@ -280,7 +280,7 @@ void addTestWithValue() {
             uint64_t id = run->id;
             host->park(*run);
             host->workers->submit([host, id] { host->loop->post([host, id] { host->resume(id); }); });
-            ctx.vm.yielding = true;
+            ctx.vm.RequestYield();
             return IntrinsicResult(Value::one, false);
         }
         if (partial.result.IsNumber() && partial.result.DoubleValue() == 1) {
@@ -361,16 +361,16 @@ void initMiniScriptRuntime(const ScriptHostOptions& options) {
     addTestWithValue();
     g_callbackStub = compileCallbackStub();
 
-    // The built-in type maps (string, list, map, number, funcRef, error) are
-    // shared by every VM in the process. Unfrozen, a script could add a method
-    // to `string` and change every other request's behavior.
+    // The built-in type maps (string, list, map, number, funcRef, error):
+    // each run gets its own copies, so a method a script adds is its own
+    // (MS2 #37). These are the process-wide originals the copies are made
+    // from, which no script should reach; frozen in case one does.
     MiniScript::CoreIntrinsics::StringType().Freeze();
     MiniScript::CoreIntrinsics::ListType().Freeze();
     MiniScript::CoreIntrinsics::MapType().Freeze();
     MiniScript::CoreIntrinsics::NumberType().Freeze();
     MiniScript::CoreIntrinsics::FunctionType().Freeze();
     MiniScript::CoreIntrinsics::ErrorType().Freeze();
-    MiniScript::CoreIntrinsics::IntrinsicsMap();   // built frozen
 }
 
 void prepareInterpreter(Run& run, const MiniScript::List<MiniScript::FuncDef>& program) {
@@ -381,6 +381,8 @@ void prepareInterpreter(Run& run, const MiniScript::List<MiniScript::FuncDef>& p
     run.interp.set_standardOutput([print, file](String text, bool) {
         if (print) print(file, std::string(text.c_str(), static_cast<size_t>(text.LengthB())));
     });
+    // Copied to the VM that Reset makes; vm.Reset (between phases) keeps it.
+    run.interp.set_MemoryLimit(static_cast<int64_t>(run.host->budgetOf(run).memoryBytes));
     run.interp.Reset(program);
     if (run.kind == Run::Kind::Data) return;
     if (run.jobFile) {

@@ -1,8 +1,8 @@
 // ScriptHost: the script thread and its scheduler (Arch §3).
 //
 // Runnable VMs take turns, one slice each, round-robin. A slice is
-// `sliceInstructions` instructions, or less if the VM finishes, yields, or
-// parks. The scheduler runs slices in batches of a couple of milliseconds,
+// `sliceInstructions` instructions or `sliceSeconds`, whichever comes first,
+// or less if the VM finishes, yields, or parks. The scheduler runs slices in batches of a couple of milliseconds,
 // then lets the loop handle timers and posted work (new runs, finished worker
 // tasks) before the next batch.
 
@@ -30,6 +30,11 @@ std::string overBudget(const Run& run, const std::string& requestMessage) {
     return requestMessage;
 }
 
+// What a budget message calls the run.
+std::string runNoun(const Run& run) {
+    return run.kind == Run::Kind::Request ? "the request" : run.kind == Run::Kind::Job ? "the job" : "the run";
+}
+
 std::atomic<bool> g_hostExists{false};
 
 HandlerOutcome errorOutcome(std::string message, std::string file) {
@@ -43,6 +48,12 @@ HandlerOutcome errorOutcome(std::string message, std::string file) {
 std::string describeMs(std::chrono::milliseconds ms) {
     if (ms.count() % 1000 == 0) return std::to_string(ms.count() / 1000) + " s";
     return std::to_string(ms.count()) + " ms";
+}
+
+std::string describeBytes(int64_t bytes) {
+    constexpr int64_t kMB = 1024 * 1024;
+    if (bytes % kMB == 0) return std::to_string(bytes / kMB) + " MB";
+    return std::to_string(bytes) + " bytes";
 }
 
 }  // namespace
@@ -240,10 +251,18 @@ void ScriptHost::Impl::pump() {
 bool ScriptHost::Impl::slice(Run& run) {
     MiniScript::VM vm = run.interp.vm();
     vm.set_yielding(false);
-    vm.Run(options.sliceInstructions);
-    run.instructions += options.sliceInstructions;
+    int64_t before = vm.CyclesExecuted();
+    vm.Run(options.sliceInstructions, options.sliceSeconds);
+    run.instructions += static_cast<uint64_t>(vm.CyclesExecuted() - before);
 
     if (!vm.Error().IsNull()) {
+        if (vm.MemoryLimit() > 0 && vm.MemoryUsed() > vm.MemoryLimit()) {
+            // MS2's "Out of memory" runtime error: a budget, like the others.
+            finish(run, errorOutcome(overBudget(run, runNoun(run) + " used more than its memory budget (" +
+                                                         describeBytes(vm.MemoryLimit()) + ")"),
+                                     run.fileName));
+            return false;
+        }
         HandlerOutcome o;
         o.kind = HandlerOutcome::Kind::Error;
         o.error = scriptErrorFrom(vm.Error(), run.fileName);
@@ -315,11 +334,8 @@ bool ScriptHost::Impl::slice(Run& run) {
     }
     uint64_t limit = run.instructionLimit ? run.instructionLimit : budgetOf(run).instructions;
     if (run.instructions >= limit) {
-        finish(run, errorOutcome(overBudget(run, std::string(run.kind == Run::Kind::Request ? "the request"
-                                                             : run.kind == Run::Kind::Job   ? "the job"
-                                                                                            : "the run") +
-                                                     " used more than its budget of " + std::to_string(limit) +
-                                                     " instructions (an endless loop?)"),
+        finish(run, errorOutcome(overBudget(run, runNoun(run) + " used more than its budget of " +
+                                                     std::to_string(limit) + " instructions (an endless loop?)"),
                                  run.fileName));
         return false;
     }

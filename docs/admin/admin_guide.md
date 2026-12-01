@@ -1057,7 +1057,7 @@ admin to add users without opening sign-up will come later.)
 
 ## Server limits: `--server-config`
 
-An app sets its own limits on each request (instructions, seconds) and on
+An app sets its own limits on each request (instructions, seconds, memory) and on
 sessions (size, how long they last, how many). On a server shared with other
 people's apps, you can set **ceilings** on those: an app value above one is
 lowered to it, with a warning in the log. A file given with
@@ -1068,9 +1068,9 @@ lowered to it, with a warning in the log. A file given with
 // /etc/fourfold/server.ms
 server = {}
 server.ceilings = {}
-server.ceilings.budget = {"instructions": 50000000, "seconds": 20}
+server.ceilings.budget = {"instructions": 50000000, "seconds": 20, "memoryMB": 64}
 server.ceilings.session = {"capKB": 64, "userMaxDays": 30}
-server.ceilings.jobs = {"instructions": 100000000, "seconds": 60, "workers": 2}
+server.ceilings.jobs = {"instructions": 100000000, "seconds": 60, "memoryMB": 256, "workers": 2}
 server.ceilings.server = {"connections": 2000, "requests": 64}
 ```
 
@@ -1078,11 +1078,12 @@ server.ceilings.server = {"connections": 2000, "requests": 64}
 |---|---|
 | `budget.instructions` | instructions per request: 10,000,000 |
 | `budget.seconds` | seconds per request, including waiting: 10 |
+| `budget.memoryMB` | memory a request may keep: 64 MB |
 | `session.capKB` | the largest session: 64 KB |
 | `session.anonIdleHours`, `anonMaxDays` | when an anonymous session ends: 24 hours idle, 7 days at most |
 | `session.userIdleDays`, `userMaxDays` | when a signed-in session ends: 14 days idle, 30 at most |
 | `session.anonPerAddress`, `anonTotal` | anonymous sessions per visitor address, and in all: 1,000; 100,000 |
-| `jobs.instructions`, `jobs.seconds` | each background job run's limits: 100,000,000; 60 |
+| `jobs.instructions`, `jobs.seconds`, `jobs.memoryMB` | each background job run's limits: 100,000,000; 60; 256 MB |
 | `jobs.workers` | background jobs running at once: 2 |
 | `server.connections`, `connectionsPerAddress` | connections at once, in all and per address (see [Connection limits](#connection-limits)) |
 | `server.streams`, `streamsPerAddress` | live-update streams open at once, in all and per address: 1,000; 20 |
@@ -1299,12 +1300,10 @@ as privately), and a Postgres database (use `pg_dump`).
 
 ## Known gaps
 
-`fourfold serve` prints the first when it starts.
-
-- **No per-request memory limit.** Time and instruction limits apply, but a
-  script can use as much memory as the machine has. A memory limit for the
-  process from the service manager (`MemoryMax=` in systemd) at least
-  protects everything else on the machine.
+- **Memory limits are per request, not per process.** Each request (64 MB
+  by default) and job (256 MB) has its own, but many at once can add up to
+  more than the machine has. Keep a limit on the whole process from the
+  service manager (`MemoryMax=` in systemd), as the units here do.
 - **Visitor addresses behind a proxy** are known only if you list the
   proxy in `config.proxy.trust`; see
   [Behind a reverse proxy](#behind-a-reverse-proxy).
