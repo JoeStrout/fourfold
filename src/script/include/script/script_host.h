@@ -72,7 +72,7 @@ struct ScriptHostOptions {
     // kept apart so a slow API can't hold up the rest. Calls past this many
     // at once wait their turn (within their run's time budget).
     size_t networkThreads = 8;
-    // Registers the _test* intrinsics (for tests and sample apps).
+    // Gives runs the _test* intrinsics (for tests and sample apps).
     bool testIntrinsics = false;
     // Where `print` goes: the file that printed, and the text. Default: dropped.
     std::function<void(const std::string& file, const std::string& text)> printOutput;

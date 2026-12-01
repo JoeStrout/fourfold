@@ -45,7 +45,7 @@ struct Run {
     Phase phase = Phase::TopLevel;
     ScriptHost::Impl* host = nullptr;
     std::string fileName;                   // "code/pages/hello.ms", for errors and print
-    const std::map<std::string, MiniScript::FuncDef>* libs = nullptr;   // what `import` can find
+    const std::map<std::string, MiniScript::CompiledProgram>* libs = nullptr;   // what `import` can find
 
     // Request runs only.
     std::shared_ptr<const CompiledApp> app;   // pins the bundle
@@ -163,7 +163,7 @@ void initMiniScriptRuntime(const ScriptHostOptions& options);
 
 // Sets the interpreter up for a run: output, host data, and the globals the
 // engine provides before a page's top level runs (`get` and `post`).
-void prepareInterpreter(Run& run, const MiniScript::List<MiniScript::FuncDef>& program);
+void prepareInterpreter(Run& run, const MiniScript::CompiledProgram& program);
 
 // "return __ffCallback(__ffCallbackArg)", compiled once (runtime.cpp): how an
 // intrinsic calls a script function without breaking the VM's time slicing.

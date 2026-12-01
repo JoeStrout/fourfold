@@ -714,7 +714,7 @@ TEST_CASE("ScriptHost: test intrinsics are off unless asked for") {
     Scripts s(options);
     HandlerOutcome o = s.render("render = function(req)\n  return _testSlowWork(1, 2)\nend function\n");
     REQUIRE(o.kind == HandlerOutcome::Kind::Error);
-    CHECK(contains(o.error.message, "only available in tests"));
+    CHECK(contains(o.error.message, "_testSlowWork"));   // an unknown identifier
 }
 
 // --- Memory ---
@@ -1101,8 +1101,9 @@ TEST_CASE("DataEvaluator: a restricted VM") {
     check("x = file.readLines(\"a.txt\")\n", "can't be used");
     check("dropbox.write \"a\", \"b\"\nx = 1\n", "can't be used");
     check("users.grant \"u\", \"admin\"\nx = 1\n", "can't be used");
-    check("import \"util\"\nx = 1\n", "import can't be used");
-    check("wait 1\nx = 1\n", "can't be used");
+    // import and wait aren't there at all (MS2 #38).
+    check("import \"util\"\nx = 1\n", "Undefined Identifier: 'import'");
+    check("wait 1\nx = 1\n", "Undefined Identifier: 'wait'");
     check("x = 1\nwhile true\n  x = x + 1\nend while\n", "budget");
     check("x = @print\n", "function");
     check("x = new RawData\n", "RawData");

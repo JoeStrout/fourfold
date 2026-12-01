@@ -13,10 +13,10 @@ File references are to MS2's C# sources (`cs/`), which the C++ in `generated/` i
 | 3 | `Run` reports the instructions it executed | [#35](https://github.com/JoeStrout/miniscript2/issues/35) | **Done** (adopted in M11.3) | - |
 | 4 | Intrinsics can charge extra instructions | [#36](https://github.com/JoeStrout/miniscript2/issues/36) | **Closed** another way: a time limit per slice (adopted in M11.3) | - |
 | 5 | Built-in type maps per VM (or copy-on-write) | [#37](https://github.com/JoeStrout/miniscript2/issues/37) | **Done** (adopted in M11.3) | - |
-| 6 | Intrinsic sets per VM | [#38](https://github.com/JoeStrout/miniscript2/issues/38) | Medium (M6) | Process-wide replacement, plus checks inside each intrinsic |
-| 7 | Cheaper, configurable VM construction | [#39](https://github.com/JoeStrout/miniscript2/issues/39) | Medium | None needed yet |
+| 6 | Intrinsic sets per VM | [#38](https://github.com/JoeStrout/miniscript2/issues/38) | **Done** (adopted) | - |
+| 7 | Cheaper, configurable VM construction | [#39](https://github.com/JoeStrout/miniscript2/issues/39) | **Done** | - |
 | 8 | Binary-safe strings (NUL bytes) | [#40](https://github.com/JoeStrout/miniscript2/issues/40) | Medium (M7, M9) | NUL becomes U+FFFD |
-| 9 | A public compile API returning a rooted program | [#41](https://github.com/JoeStrout/miniscript2/issues/41) | Low | Our own copy of the compile pipeline, plus manual rooting |
+| 9 | A public compile API returning a rooted program | [#41](https://github.com/JoeStrout/miniscript2/issues/41) | **Done** (adopted) | - |
 | 10 | `Interpreter` releases its globals when destroyed | [#42](https://github.com/JoeStrout/miniscript2/issues/42) | Low (easy) | Always call `Reset()` |
 | 11 | `Globals` id counter that can't overflow | [#43](https://github.com/JoeStrout/miniscript2/issues/43) | Low (easy) | None |
 | 12 | `RunFunction` fails cleanly if the callee yields or waits | [#44](https://github.com/JoeStrout/miniscript2/issues/44) | Low | Never use it |
@@ -129,6 +129,8 @@ File references are to MS2's C# sources (`cs/`), which the C++ in `generated/` i
 
 *MS2 issue: [#38](https://github.com/JoeStrout/miniscript2/issues/38)*
 
+**Done** (MS2, not yet committed): an `IntrinsicSet` per VM (`Interpreter.Intrinsics`, or `vm.SetIntrinsics`), made from `IntrinsicSet::All()` or `Core()` with `Add` and `Remove`; `Intrinsic::CreateUnregistered` makes one that only VMs given it have. **Adopted:** each run gets one of three sets (`intrinsicsFor` in `runtime.cpp`). The test intrinsics are unregistered, in the set only for a host made with `testIntrinsics`. Declaration and config files (`Kind::Data`) have no `import` or `wait`, which now give "Undefined Identifier" there. Kept as they were: the friendly replacements for `input`, `reset`, `_in`, `_out` and `gc` (a clearer message than an unknown name), and the "can't be used at a page's top level" checks, since the same top-level code may wait in a request but not during compiling. The notes below are as first written.
+
 **Problem.** The intrinsic registry is process-wide (`Intrinsic._all`). Each VM copies all of it at `Reset`. There's no way to remove an intrinsic, and replacing one works only before it's first built (`EnsureBuilt` copies the code once).
 
 **Suggested shape.** Let the host give `VM.Reset` (or the `Interpreter`) the set of intrinsics this VM should have. That could be a filter, an explicit table, or "the core set plus these, minus those". The `intrinsics` map would then list only what the VM has.
@@ -145,6 +147,8 @@ File references are to MS2's C# sources (`cs/`), which the C++ in `generated/` i
 ## 7. Cheaper, configurable VM construction
 
 *MS2 issue: [#39](https://github.com/JoeStrout/miniscript2/issues/39)*
+
+**Done** (MS2, not yet committed): a VM starts with small stacks that grow as needed, shares the default intrinsic table, and unregisters its GC mark callback in O(1). In MS2's own measure, creating, running and dropping an interpreter fell from about 28 µs to about 4.5 µs, and a parked one holds about 6 KB, where the stacks alone were about 165 KB. Nothing for Fourfold to change. The notes below are as first written.
 
 **Problem.**
 - `Interpreter.Reset(functions)` always creates `VM.New()` with the default sizes. That preallocates 10,240 stack slots, 10,240 name slots (about 160 KB), and 256 call frames.
@@ -182,6 +186,8 @@ M2 measured about 0.1 ms per fresh VM, most of it here.
 ## 9. A public compile API returning a rooted program
 
 *MS2 issue: [#41](https://github.com/JoeStrout/miniscript2/issues/41)*
+
+**Done** (MS2 `934a8bc`) as suggested: `Interpreter.CompileProgram(source, fileName, out error)` returns a `CompiledProgram` (`Functions()`, `MainFunction()`), rooted until its last reference goes away (or `Release()`), which `Interpreter.Reset(CompiledProgram)` runs. A companion, `Interpreter.CompileModule`, does the same for an importable module. **Adopted:** Fourfold's copy of the pipeline is now a one-line call to `CompileProgram`; pages, the seed, migrations and handler stubs hold `CompiledProgram`s, and libs and migration helpers come from `CompileModule`; `ScriptBundle::root` and its root list are gone. (The process-lifetime callback stub in `runtime.cpp` still uses `CompileToFunc` plus `AddRoot`, since a static `CompiledProgram` would be released after MS2's GC state at exit.) The notes below are as first written.
 
 **Problem.** `InterpreterStorage.Compile` keeps its result in the protected `compiledFunctions`. A host that compiles once and runs many VMs must copy the parse → simplify → code-generate pipeline itself. The compiled functions' constants (nested function templates, long strings) are GC values, but nothing roots them while no VM is running them. They're swept between runs unless the host roots them.
 

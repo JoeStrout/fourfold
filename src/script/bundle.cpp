@@ -25,13 +25,6 @@ int ScriptBundle::liveCount() {
 
 ScriptBundle::~ScriptBundle() {
     g_liveBundles--;
-    for (const MiniScript::Value& v : roots_) MiniScript::GCManager::RemoveRoot(v);
-}
-
-void ScriptBundle::root(MiniScript::FuncDef main) {
-    MiniScript::Value ref = MiniScript::Value::make_funcref(main, MiniScript::Value::Null);
-    MiniScript::GCManager::AddRoot(ref);
-    roots_.push_back(ref);
 }
 
 const PageProgram* ScriptBundle::page(const RelPath& source) const {

@@ -12,8 +12,7 @@
 
 namespace fourfold {
 
-using MiniScript::FuncDef;
-using MiniScript::List;
+using MiniScript::CompiledProgram;
 using MiniScript::String;
 using MiniScript::Value;
 
@@ -31,29 +30,11 @@ bool isIdentifier(const std::string& s) {
     return true;
 }
 
-// The parse → simplify → generate pipeline of InterpreterStorage::Compile,
-// which keeps its result to itself; we need the functions, to load them into
-// many VMs. On an error, returns an empty list and sets `error`.
-List<FuncDef> compileProgram(const std::string& source, const std::string& fileName, Value* error) {
-    *error = Value::Null;
-    MiniScript::Parser parser = MiniScript::Parser::New();
-    parser.Init(String(source.data(), source.size()), String(fileName.c_str()));
-    List<MiniScript::ASTNode> statements = parser.ParseProgram();
-    parser.RequireComplete();
-    if (parser.HadError()) {
-        *error = parser.Error();
-        return List<FuncDef>();
-    }
-    for (MiniScript::Int32 i = 0; i < statements.Count(); i++) statements[i] = statements[i].Simplify();
-    MiniScript::BytecodeEmitter emitter = MiniScript::BytecodeEmitter::New();
-    MiniScript::CodeGenerator generator = MiniScript::CodeGenerator::New(emitter);
-    generator.set_FileName(String(fileName.c_str()));
-    generator.CompileProgram(statements, "@main");
-    if (!generator.Error().IsNull()) {
-        *error = generator.Error();
-        return List<FuncDef>();
-    }
-    return generator.GetFunctions();
+// Compiles a whole .ms file (or a stub) to a program that many VMs can run.
+// On an error, returns a null program and sets `error`.
+CompiledProgram compileProgram(const std::string& source, const std::string& fileName, Value* error) {
+    return MiniScript::Interpreter::CompileProgram(String(source.data(), source.size()), String(fileName.c_str()),
+                                                   error);
 }
 
 Diagnostic diagnosticFrom(const ScriptError& e) {
@@ -61,15 +42,13 @@ Diagnostic diagnosticFrom(const ScriptError& e) {
 }
 
 // Compiles "_ff_result = <call>" once per distinct call, shared by all pages.
-const List<FuncDef>* stubFor(const std::string& call, ScriptBundle& bundle,
-                             std::map<std::string, List<FuncDef>>& cache) {
+const CompiledProgram* stubFor(const std::string& call, std::map<std::string, CompiledProgram>& cache) {
     auto it = cache.find(call);
     if (it != cache.end()) return &it->second;
     Value error;
-    List<FuncDef> functions = compileProgram("_ff_result = " + call, "(fourfold)", &error);
+    CompiledProgram program = compileProgram("_ff_result = " + call, "(fourfold)", &error);
     if (!error.IsNull()) return nullptr;   // can't happen: names are checked identifiers
-    bundle.root(functions[0]);
-    return &cache.emplace(call, functions).first->second;
+    return &cache.emplace(call, program).first->second;
 }
 
 // The call a stub makes: "render(_ff_req)", or "get.more" for a handler
@@ -169,7 +148,7 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
     CompiledScripts out;
     std::unique_ptr<ScriptBundle> bundle = std::make_unique<ScriptBundle>();
     std::map<std::string, References> libRefs;   // by import name
-    std::map<std::string, List<FuncDef>> stubCache;
+    std::map<std::string, CompiledProgram> stubCache;
     bool failed = false;
     size_t next = 0;   // the next step: libs first, then pages, jobs, migrations and the seed
 
@@ -217,13 +196,12 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
         }
         Value compileError;
         const std::string& source = lib.contents();
-        FuncDef module = MiniScript::Interpreter::CompileToFunc(String(source.data(), source.size()),
-                                                                String(fileName.c_str()), &compileError);
+        CompiledProgram module = MiniScript::Interpreter::CompileModule(String(source.data(), source.size()),
+                                                                        String(fileName.c_str()), &compileError);
         if (!compileError.IsNull()) {
             error(scriptErrorFrom(compileError, fileName));
             return;
         }
-        bundle->root(module);
         bundle->libs[importName] = module;
         libRefs[importName] = scanReferences(source);
     }
@@ -244,25 +222,23 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
             std::string importName(base.substr(0, base.size() - 3));
             Value compileError;
             const std::string& source = helper.contents();
-            FuncDef module = MiniScript::Interpreter::CompileToFunc(String(source.data(), source.size()),
-                                                                    String(fileName.c_str()), &compileError);
+            CompiledProgram module = MiniScript::Interpreter::CompileModule(String(source.data(), source.size()),
+                                                                            String(fileName.c_str()), &compileError);
             if (!compileError.IsNull()) {
                 error(scriptErrorFrom(compileError, fileName));
                 ok = false;
                 continue;
             }
-            bundle->root(module);
             program.helpers[importName] = module;
             helperNames.insert(importName);
             refs.emplace_back(fileName, scanReferences(source));
         }
         Value compileError;
-        program.functions = compileProgram(m.main.contents(), mainName, &compileError);
+        program.compiled = compileProgram(m.main.contents(), mainName, &compileError);
         if (!compileError.IsNull()) {
             error(scriptErrorFrom(compileError, mainName));
             return;
         }
-        bundle->root(program.functions[0]);
         refs.emplace_back(mainName, scanReferences(m.main.contents()));
         for (const auto& [fileName, r] : refs) {
             if (!m.folder && r.db) {
@@ -286,7 +262,7 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
                 ok = false;
             }
         }
-        const List<FuncDef>* stub = stubFor("migrate", *bundle, stubCache);
+        const CompiledProgram* stub = stubFor("migrate", stubCache);
         if (!ok || !stub) return;
         program.stub = {*stub};
         bundle->migrations.emplace(m.number, std::move(program));
@@ -297,15 +273,14 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
     void compileSeed(const CodeFile& file) {
         std::string fileName = codeFileName(file.path());
         Value compileError;
-        List<FuncDef> functions = compileProgram(file.contents(), fileName, &compileError);
+        CompiledProgram compiled = compileProgram(file.contents(), fileName, &compileError);
         if (!compileError.IsNull()) {
             error(scriptErrorFrom(compileError, fileName));
             return;
         }
-        bundle->root(functions[0]);
         PageProgram program;
         program.fileName = fileName;
-        program.functions = functions;
+        program.compiled = compiled;
         bundle->seed = std::move(program);
     }
 
@@ -337,13 +312,12 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
     void compilePage(const CodeFile& file, bool jobFile) {
         std::string fileName = codeFileName(file.path());
         Value compileError;
-        List<FuncDef> functions = compileProgram(file.contents(), fileName, &compileError);
+        CompiledProgram compiled = compileProgram(file.contents(), fileName, &compileError);
         if (!compileError.IsNull()) {
             error(scriptErrorFrom(compileError, fileName));
             postNext();
             return;
         }
-        bundle->root(functions[0]);
 
         // Find the handlers by running the top level, as each request will,
         // in slices among the requests being served.
@@ -356,27 +330,27 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
         auto self = shared_from_this();
         RelPath path = file.path();
         bool session = usesSession(scanReferences(file.contents()));
-        run->discovered = [self, path, functions, session, jobFile](Run& r, const HandlerOutcome& outcome) {
+        run->discovered = [self, path, compiled, session, jobFile](Run& r, const HandlerOutcome& outcome) {
             if (outcome.kind == HandlerOutcome::Kind::Error) {
                 self->error(outcome.error);
             } else if (jobFile) {
-                self->discoverJobs(r, path, functions);
+                self->discoverJobs(r, path, compiled);
             } else {
-                self->discover(r, path, functions, session);
+                self->discover(r, path, compiled, session);
             }
             self->postNext();
         };
-        prepareInterpreter(*run, functions);
+        prepareInterpreter(*run, compiled);
         host->schedule(std::move(run));
     }
 
     // Reads a job file's jobs (the `job` map) from the globals its top
     // level left.
-    void discoverJobs(Run& run, const RelPath& path, const List<FuncDef>& functions) {
+    void discoverJobs(Run& run, const RelPath& path, const CompiledProgram& compiled) {
         const std::string& fileName = run.fileName;
         PageProgram program;
         program.fileName = fileName;
-        program.functions = functions;
+        program.compiled = compiled;
         PageHandlers handlers;
         bool ok = true;
         Value map = run.interp.GetGlobalValue("job");
@@ -404,7 +378,7 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
                 ok = false;
                 continue;
             }
-            if (const List<FuncDef>* stub = stubFor(callFor(label, value), *bundle, stubCache)) {
+            if (const CompiledProgram* stub = stubFor(callFor(label, value), stubCache)) {
                 handlers.job.push_back(name);
                 program.stubs[label] = {*stub};
             }
@@ -416,11 +390,11 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
     }
 
     // Reads a page's handlers from the globals its top level left.
-    void discover(Run& run, const RelPath& path, const List<FuncDef>& functions, bool usesSession) {
+    void discover(Run& run, const RelPath& path, const CompiledProgram& compiled, bool usesSession) {
         const std::string& fileName = run.fileName;
         PageProgram program;
         program.fileName = fileName;
-        program.functions = functions;
+        program.compiled = compiled;
         PageHandlers handlers;
         handlers.usesSession = usesSession;
         bool pageOk = true;
@@ -471,7 +445,7 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
         if (!render.IsNull()) {
             if (!render.IsFuncRef()) {
                 pageError("render must be a function");
-            } else if (const List<FuncDef>* stub = stubFor(callFor("render", render), *bundle, stubCache)) {
+            } else if (const CompiledProgram* stub = stubFor(callFor("render", render), stubCache)) {
                 handlers.render = true;
                 program.stubs["render"] = {*stub};
             }
@@ -498,7 +472,7 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
                     pageError(label + " must be a function");
                     continue;
                 }
-                if (const List<FuncDef>* stub = stubFor(callFor(label, value), *bundle, stubCache)) {
+                if (const CompiledProgram* stub = stubFor(callFor(label, value), stubCache)) {
                     names.push_back(name);
                     program.stubs[label] = {*stub};
                 }
@@ -595,7 +569,7 @@ constexpr uint64_t kDataInstructions = 1'000'000;
 void ScriptHost::Impl::evaluate(const std::string& source, const std::string& fileName, const std::string& global,
                                 std::function<void(EvaluatedData)> done) {
     Value compileError;
-    List<FuncDef> functions = compileProgram(source, fileName, &compileError);
+    CompiledProgram compiled = compileProgram(source, fileName, &compileError);
     if (!compileError.IsNull()) {
         EvaluatedData out;
         out.error = scriptErrorFrom(compileError, fileName);
@@ -607,7 +581,6 @@ void ScriptHost::Impl::evaluate(const std::string& source, const std::string& fi
     run->host = this;
     run->fileName = fileName;
     run->instructionLimit = kDataInstructions;
-    // The functions are kept alive by the interpreter that runs them.
     run->discovered = [global, fileName, done](Run& r, const HandlerOutcome& outcome) {
         EvaluatedData out;
         if (outcome.kind == HandlerOutcome::Kind::Error) {
@@ -627,7 +600,7 @@ void ScriptHost::Impl::evaluate(const std::string& source, const std::string& fi
         }
         done(std::move(out));
     };
-    prepareInterpreter(*run, functions);
+    prepareInterpreter(*run, compiled);   // the interpreter keeps it alive
     schedule(std::move(run));
 }
 

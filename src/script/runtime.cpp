@@ -3,7 +3,8 @@
 // MS2's intrinsic registry is process-wide, and an intrinsic's code is copied
 // into its function the first time a VM is built, so everything here happens
 // once, on the script thread, before the first VM (see the MS2 notes in
-// docs/design/m2-results.md).
+// docs/design/m2-results.md). Which intrinsics a run has is then up to the
+// IntrinsicSet it's given (MS2 #38): see intrinsicsFor.
 
 #include <cctype>
 #include <cmath>
@@ -20,6 +21,7 @@ using MiniScript::ErrorTypes;
 using MiniScript::FuncDef;
 using MiniScript::Intrinsic;
 using MiniScript::IntrinsicResult;
+using MiniScript::IntrinsicSet;
 using MiniScript::String;
 using MiniScript::Value;
 
@@ -35,6 +37,21 @@ namespace {
 // calls a script function with an argument without breaking the VM's time
 // slicing (see _testWithValue).
 FuncDef g_callbackStub;
+
+// What each kind of run has (see intrinsicsFor), made once all the
+// intrinsics are registered.
+IntrinsicSet g_standard;    // every run but these:
+IntrinsicSet g_withTests;   // in a host made with testIntrinsics
+IntrinsicSet g_data;        // a declaration or config file: no import, no waiting
+
+// The test intrinsics, unregistered: only g_withTests has them.
+std::vector<Intrinsic> g_testIntrinsics;
+
+// The intrinsics a run has. Those it hasn't can't be reached at all.
+IntrinsicSet intrinsicsFor(const Run& run) {
+    if (run.kind == Run::Kind::Data) return g_data;
+    return run.host->options.testIntrinsics ? g_withTests : g_standard;
+}
 
 IntrinsicResult errorResult(const std::string& message) {
     return IntrinsicResult(ErrorTypes::RuntimeError(String(message.data(), message.size())));
@@ -188,13 +205,10 @@ void addImport() {
                 return errorResult("import needs the name of a file in code/lib/, like import \"util\"");
             }
             Run* run = Run::of(ctx);
-            if (run && run->kind == Run::Kind::Data) {
-                return errorResult("import can't be used in a declaration or config file");
-            }
             if (!run || !run->libs) return errorResult("import isn't available here");
             auto it = run->libs->find(name);
             if (it == run->libs->end()) return errorResult("import: there's no code/lib/" + name + ".ms");
-            ctx.vm.ManuallyPushCall(ctx.baseIndex, it->second);
+            ctx.vm.ManuallyPushCall(ctx.baseIndex, it->second.MainFunction());
             return IntrinsicResult(arg, false);
         }
         // The module has run; its result is its locals map.
@@ -227,27 +241,20 @@ void replaceWait() {
     });
 }
 
-// Test intrinsics. Registered always (the registry is process-wide), but
-// they work only in a host created with testIntrinsics.
-Run* testRun(Context& ctx, const char* name, IntrinsicResult& error) {
-    Run* run = parkableRun(ctx, name, error);
-    if (run && !run->host->options.testIntrinsics) {
-        error = errorResult(std::string(name) + " is only available in tests");
-        return nullptr;
-    }
-    return run;
-}
+// Test intrinsics. Unregistered, so only a run in a host created with
+// testIntrinsics has them (g_withTests).
 
 // _testSlowWork(ms, x): does `ms` milliseconds of "work" on the worker pool,
 // with the VM parked, then returns x.
 void addTestSlowWork() {
-    Intrinsic f = Intrinsic::Create("_testSlowWork");
+    Intrinsic f = Intrinsic::CreateUnregistered("_testSlowWork");
+    g_testIntrinsics.push_back(f);
     f.AddParam("ms", Value::zero);
     f.AddParam("x", Value::Null);
     f.set_Code([](Context ctx, IntrinsicResult partial) {
         if (!partial.done) return IntrinsicResult(ctx.GetArg(1));   // the work is done
         IntrinsicResult error = IntrinsicResult::Null;
-        Run* run = testRun(ctx, "_testSlowWork", error);
+        Run* run = parkableRun(ctx, "_testSlowWork", error);
         if (!run) return error;
         double ms = ctx.GetArg(0).NumericVal();
         auto delay = std::chrono::milliseconds(ms > 0 ? static_cast<int64_t>(ms) : 0);
@@ -267,13 +274,14 @@ void addTestSlowWork() {
 // its result. This is the shape of file.update(path, @f) (M5): an intrinsic
 // that waits, then calls back into script, without blocking the thread.
 void addTestWithValue() {
-    Intrinsic f = Intrinsic::Create("_testWithValue");
+    Intrinsic f = Intrinsic::CreateUnregistered("_testWithValue");
+    g_testIntrinsics.push_back(f);
     f.AddParam("x", Value::Null);
     f.AddParam("f", Value::Null);
     f.set_Code([](Context ctx, IntrinsicResult partial) {
         if (partial.done) {
             IntrinsicResult error = IntrinsicResult::Null;
-            Run* run = testRun(ctx, "_testWithValue", error);
+            Run* run = parkableRun(ctx, "_testWithValue", error);
             if (!run) return error;
             if (!ctx.GetArg(1).IsFuncRef()) return errorResult("_testWithValue needs a function");
             ScriptHost::Impl* host = run->host;
@@ -361,6 +369,14 @@ void initMiniScriptRuntime(const ScriptHostOptions& options) {
     addTestWithValue();
     g_callbackStub = compileCallbackStub();
 
+    // Each kind of run has only what it may use (MS2 #38).
+    g_standard = IntrinsicSet::All();
+    g_withTests = g_standard.Copy();
+    for (Intrinsic f : g_testIntrinsics) g_withTests.Add(f);
+    g_data = g_standard.Copy();
+    g_data.Remove("import");
+    g_data.Remove("wait");
+
     // The built-in type maps (string, list, map, number, funcRef, error):
     // each run gets its own copies, so a method a script adds is its own
     // (MS2 #37). These are the process-wide originals the copies are made
@@ -373,8 +389,9 @@ void initMiniScriptRuntime(const ScriptHostOptions& options) {
     MiniScript::CoreIntrinsics::ErrorType().Freeze();
 }
 
-void prepareInterpreter(Run& run, const MiniScript::List<MiniScript::FuncDef>& program) {
+void prepareInterpreter(Run& run, const MiniScript::CompiledProgram& program) {
     run.interp = MiniScript::Interpreter::New();
+    run.interp.set_Intrinsics(intrinsicsFor(run));
     run.interp.set_hostData(&run);
     auto print = run.host->options.printOutput;
     std::string file = run.fileName;

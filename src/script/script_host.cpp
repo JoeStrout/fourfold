@@ -83,7 +83,7 @@ void ScriptHost::Impl::startRun(std::shared_ptr<const CompiledApp> app, HandlerR
     run->handler = std::move(handler);
     run->context = std::move(context);
     run->done = std::move(done);
-    prepareInterpreter(*run, page->functions);
+    prepareInterpreter(*run, page->compiled);
     std::shared_ptr<SessionAccess> session = run->context.session;
     if (!session) {
         schedule(std::move(run));
@@ -139,7 +139,7 @@ void ScriptHost::Impl::startJob(std::shared_ptr<const CompiledApp> app, HandlerR
     run->context.form.reset();
     run->context.request = RequestFacts{};
     run->done = std::move(done);
-    prepareInterpreter(*run, page->functions);
+    prepareInterpreter(*run, page->compiled);
     schedule(std::move(run));
 }
 
@@ -167,7 +167,7 @@ void ScriptHost::Impl::startMigration(std::shared_ptr<const CompiledApp> app, in
         run->fileName = bundle->seed->fileName;
         run->libs = &bundle->libs;
         run->context.queries = &app->queries;
-        prepareInterpreter(*run, bundle->seed->functions);
+        prepareInterpreter(*run, bundle->seed->compiled);
         schedule(std::move(run));
         return;
     }
@@ -188,7 +188,7 @@ void ScriptHost::Impl::startMigration(std::shared_ptr<const CompiledApp> app, in
     // single-file migration has no database at all.
     run->context.queries = &migration->queries;
     if (!migration->usesDatabase()) run->context.db = nullptr;
-    prepareInterpreter(*run, it->second.functions);
+    prepareInterpreter(*run, it->second.compiled);
     schedule(std::move(run));
 }
 
@@ -281,7 +281,7 @@ bool ScriptHost::Impl::slice(Run& run) {
                     return false;
                 }
                 run.phase = Run::Phase::Handler;
-                vm.Reset(run.migration->stub.functions, run.interp.GetGlobals());
+                vm.Reset(run.migration->stub.compiled.Functions(), run.interp.GetGlobals());
                 return true;
             }
             MiniScript::Value result = run.interp.GetGlobalValue("_ff_result");
@@ -300,7 +300,7 @@ bool ScriptHost::Impl::slice(Run& run) {
             MiniScript::Value args = toValue(run.jobArgs);
             args.Freeze();
             run.interp.SetGlobalValue("_ff_req", args);
-            vm.Reset(run.stub->functions, run.interp.GetGlobals());
+            vm.Reset(run.stub->compiled.Functions(), run.interp.GetGlobals());
             return true;
         }
         if (run.kind == Run::Kind::Job) {
@@ -326,7 +326,7 @@ bool ScriptHost::Impl::slice(Run& run) {
                 return false;
             }
             run.interp.SetGlobalValue("_ff_req", req);
-            vm.Reset(run.stub->functions, run.interp.GetGlobals());
+            vm.Reset(run.stub->compiled.Functions(), run.interp.GetGlobals());
             return true;
         }
         finish(run, outcomeFromResult(run));
