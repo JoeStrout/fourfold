@@ -26,7 +26,7 @@ The architecture left three options open (Arch, Open questions): compile on the 
 How it works (`src/script/compile.cpp`):
 
 - `ScriptHost::compileScripts` keeps its blocking signature for its caller (the lifecycle thread, never the I/O loop).
-- On the script thread, a `CompileJob` posts one task per file: each lib, then each page. Each task compiles one file and roots its bytecode in the bundle under construction before it ends, so a collection between tasks can't sweep it.
+- On the script thread, a `CompileJob` (later renamed `BundleCompile`) posts one task per file: each lib, then each page. Each task compiles one file and roots its bytecode in the bundle under construction before it ends, so a collection between tasks can't sweep it.
 - A page's top level (which finds its handlers) runs as a **discovery run**, scheduled in slices by the same scheduler as requests. It has the same budgets as a request, and still can't park (`wait` at the top level is a compile error). When it ends, the job reads the page's handlers from its globals and posts the next file.
 - The template and route passes are MS2-free, and run on the lifecycle thread.
 

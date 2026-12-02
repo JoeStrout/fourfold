@@ -145,16 +145,19 @@ struct ScriptHost::Impl {
     // The live run with this id, or null. Script thread only.
     Run* find(uint64_t runId);
 
-    // Compiling (compile.cpp). One file at a time, each in its own posted
-    // task, with each page's top level run as a scheduled discovery run, so
-    // requests keep being served during a long compile. `done` is called on
-    // the script thread. The files must stay alive until then.
+    // Compiling (compile.cpp). One file at a time, each compiled a few
+    // hundred lines per posted task, with each page's top level run as a
+    // scheduled discovery run, so requests keep being served during a long
+    // compile, even of a large file. `done` is called on the script thread.
+    // The files must stay alive until then.
     void compile(const ScriptSources& sources, std::function<void(CompiledScripts)> done);
 
-    // Evaluating a file as data (evaluate.cpp). `done` is called on the
-    // script thread.
+    // Evaluating a file as data (compile.cpp): compiled in slices like the
+    // others, then run. `done` is called on the script thread.
     void evaluate(const std::string& source, const std::string& fileName, const std::string& global,
                   std::function<void(EvaluatedData)> done);
+    void runData(const MiniScript::CompiledProgram& compiled, const std::string& fileName, const std::string& global,
+                 std::function<void(EvaluatedData)> done);
 };
 
 // One-time MiniScript setup, and Fourfold's intrinsics (runtime.cpp). Call on

@@ -10,7 +10,8 @@
 // Touching code/.deploy compiles at once, without waiting for quiet.
 //
 // Compiles run on the instance's own thread, one at a time. The .ms files
-// are compiled on the script thread, a file at a time, between requests.
+// are compiled on the script thread, a file at a time and a few hundred
+// lines at a time, between requests.
 //
 // It also watches private/config/ (M6), if given a ConfigWatch: a changed
 // config is read again, and if it's valid, swapped into the engine; if not,

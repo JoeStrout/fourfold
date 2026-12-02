@@ -23,7 +23,7 @@ File references are to MS2's C# sources (`cs/`), which the C++ in `generated/` i
 | 13 | Not-done intrinsics yield by default | [#45](https://github.com/JoeStrout/miniscript2/issues/45) | Low | Fourfold's intrinsics set `yielding` themselves |
 | 14 | Bytecode serialization | [#46](https://github.com/JoeStrout/miniscript2/issues/46) | Low (M5: not needed for v1) | Compile only the requested page |
 | 15 | A GC per thread | [#47](https://github.com/JoeStrout/miniscript2/issues/47) | Later (M11) | Several processes |
-| 16 | Resumable compiling (one file in slices) | [#48](https://github.com/JoeStrout/miniscript2/issues/48) | Low | Compile a file at a time |
+| 16 | Resumable compiling (one file in slices) | [#48](https://github.com/JoeStrout/miniscript2/issues/48) | **Done** (adopted) | - |
 | 17 | A handle's byte count can change | (with [#33](https://github.com/JoeStrout/miniscript2/issues/33)) | **Done** (adopted in M11.3) | - |
 
 ---
@@ -129,7 +129,7 @@ File references are to MS2's C# sources (`cs/`), which the C++ in `generated/` i
 
 *MS2 issue: [#38](https://github.com/JoeStrout/miniscript2/issues/38)*
 
-**Done** (MS2, not yet committed): an `IntrinsicSet` per VM (`Interpreter.Intrinsics`, or `vm.SetIntrinsics`), made from `IntrinsicSet::All()` or `Core()` with `Add` and `Remove`; `Intrinsic::CreateUnregistered` makes one that only VMs given it have. **Adopted:** each run gets one of three sets (`intrinsicsFor` in `runtime.cpp`). The test intrinsics are unregistered, in the set only for a host made with `testIntrinsics`. Declaration and config files (`Kind::Data`) have no `import` or `wait`, which now give "Undefined Identifier" there. Kept as they were: the friendly replacements for `input`, `reset`, `_in`, `_out` and `gc` (a clearer message than an unknown name), and the "can't be used at a page's top level" checks, since the same top-level code may wait in a request but not during compiling. The notes below are as first written.
+**Done** (MS2 `f34af4c`): an `IntrinsicSet` per VM (`Interpreter.Intrinsics`, or `vm.SetIntrinsics`), made from `IntrinsicSet::All()` or `Core()` with `Add` and `Remove`; `Intrinsic::CreateUnregistered` makes one that only VMs given it have. **Adopted:** each run gets one of three sets (`intrinsicsFor` in `runtime.cpp`). The test intrinsics are unregistered, in the set only for a host made with `testIntrinsics`. Declaration and config files (`Kind::Data`) have no `import` or `wait`, which now give "Undefined Identifier" there. Kept as they were: the friendly replacements for `input`, `reset`, `_in`, `_out` and `gc` (a clearer message than an unknown name), and the "can't be used at a page's top level" checks, since the same top-level code may wait in a request but not during compiling. The notes below are as first written.
 
 **Problem.** The intrinsic registry is process-wide (`Intrinsic._all`). Each VM copies all of it at `Reset`. There's no way to remove an intrinsic, and replacing one works only before it's first built (`EnsureBuilt` copies the code once).
 
@@ -148,7 +148,7 @@ File references are to MS2's C# sources (`cs/`), which the C++ in `generated/` i
 
 *MS2 issue: [#39](https://github.com/JoeStrout/miniscript2/issues/39)*
 
-**Done** (MS2, not yet committed): a VM starts with small stacks that grow as needed, shares the default intrinsic table, and unregisters its GC mark callback in O(1). In MS2's own measure, creating, running and dropping an interpreter fell from about 28 µs to about 4.5 µs, and a parked one holds about 6 KB, where the stacks alone were about 165 KB. Nothing for Fourfold to change. The notes below are as first written.
+**Done** (MS2 `f34af4c`): a VM starts with small stacks that grow as needed, shares the default intrinsic table, and unregisters its GC mark callback in O(1). In MS2's own measure, creating, running and dropping an interpreter fell from about 28 µs to about 4.5 µs, and a parked one holds about 6 KB, where the stacks alone were about 165 KB. Nothing for Fourfold to change. The notes below are as first written.
 
 **Problem.**
 - `Interpreter.Reset(functions)` always creates `VM.New()` with the default sizes. That preallocates 10,240 stack slots, 10,240 name slots (about 160 KB), and 256 call frames.
@@ -282,6 +282,8 @@ M2 measured about 0.1 ms per fresh VM, most of it here.
 ## 16. Resumable compiling
 
 *MS2 issue: [#48](https://github.com/JoeStrout/miniscript2/issues/48)*
+
+**Done** (MS2, not yet committed): `CompileJob(source, fileName, asImport)`, whose `Step(lineBudget)` parses and compiles top-level statements until it has covered that many lines; `Program()` then gives the `CompiledProgram`, exactly as `CompileProgram` or `CompileModule` would. The job roots what it has compiled between steps. A step is at least one top-level statement, so one statement spanning many lines (a lib wrapped in a single function, say) is still compiled in one go. **Adopted:** every file Fourfold compiles (libs, pages, job files, migrations and their helpers, the seed, and declaration and config files) goes through `compileInSlices` in `compile.cpp`, 200 lines per posted task (`kCompileSliceLines`), about one batch of VM slices. Only the one-line handler stubs are still compiled in one call. Measured (release build, a 7,500-line lib and a 7,500-line page): the compile took about 100 ms, and the slowest of 40 requests served meanwhile about 4.5 ms. In a debug build, the slowest request waited about 33 ms sliced, and about 340 ms with one file per step. The notes below are as first written.
 
 **Problem.** Parsing and generating code for one file is a single call. Fourfold compiles on the script thread a file at a time, so a request arriving during a compile waits for the current file: about 20 µs per line, measured in M3. Files of normal size cost a few milliseconds, but a 5,000-line file would stall requests for about 0.1 s.
 

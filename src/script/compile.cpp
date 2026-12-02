@@ -30,11 +30,42 @@ bool isIdentifier(const std::string& s) {
     return true;
 }
 
-// Compiles a whole .ms file (or a stub) to a program that many VMs can run.
-// On an error, returns a null program and sets `error`.
+// Compiles a stub (a line or two) to a program that many VMs can run, in one
+// go; whole files go through compileInSlices. On an error, returns a null
+// program and sets `error`.
 CompiledProgram compileProgram(const std::string& source, const std::string& fileName, Value* error) {
     return MiniScript::Interpreter::CompileProgram(String(source.data(), source.size()), String(fileName.c_str()),
                                                    error);
+}
+
+// How many source lines to compile in one task on the script thread: a couple
+// of milliseconds' work (MS2 compiles roughly 6 to 20 µs a line), about one
+// batch of VM slices (kPumpBatch), so requests don't wait long behind a large
+// file's compile. A slice is at least one top-level statement, however long.
+constexpr int32_t kCompileSliceLines = 200;
+
+// Called with the compiled program, or with a null program and the error.
+using CompiledThen = std::function<void(CompiledProgram, Value error)>;
+
+// Runs one slice of `job`, then posts the next, until it's done; then calls
+// `then`. Between slices the loop serves requests (and VMs may collect
+// garbage: the job keeps what it has compiled alive).
+void stepCompile(EventLoop* loop, MiniScript::CompileJob job, CompiledThen then) {
+    if (!job.Step(kCompileSliceLines)) {
+        loop->post([loop, job, then] { stepCompile(loop, job, then); });
+        return;
+    }
+    Value error = job.Error();
+    then(job.Program(), error);
+}
+
+// Compiles a whole .ms file, a program or (`asImport`) a lib module, a
+// slice at a time on the script thread's loop; the first slice runs now.
+void compileInSlices(EventLoop* loop, const std::string& source, const std::string& fileName, bool asImport,
+                     CompiledThen then) {
+    MiniScript::CompileJob job =
+        MiniScript::CompileJob::New(String(source.data(), source.size()), String(fileName.c_str()), asImport);
+    stepCompile(loop, job, std::move(then));
 }
 
 Diagnostic diagnosticFrom(const ScriptError& e) {
@@ -132,10 +163,12 @@ References scanReferences(const std::string& source) {
 
 namespace {
 
-// One compile in progress, on the script thread. Each step is its own posted
-// task: a lib, or a page (compiled, then its top level scheduled as a
-// discovery run, whose end posts the next step).
-struct CompileJob : std::enable_shared_from_this<CompileJob> {
+// One compile in progress, on the script thread. Each step is a lib, a page,
+// a job file, a migration or the seed; it compiles its file(s) a slice at a
+// time, each slice its own posted task (see compileInSlices), and posts the
+// next step when it's done (for a page, when the discovery run of its top
+// level ends).
+struct BundleCompile : std::enable_shared_from_this<BundleCompile> {
     ScriptHost::Impl* host = nullptr;
     const std::vector<CodeFile>* pages = nullptr;
     const std::vector<CodeFile>* libs = nullptr;
@@ -165,19 +198,17 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
     void step() {
         size_t i = next++;
         size_t nLibs = libs->size(), nPages = pages->size(), nJobs = jobs->size(), nMigrations = migrations->size();
+        // Each of these posts the next step when it's done.
         if (i < nLibs) {
             compileLib((*libs)[i]);
-            postNext();
         } else if (i - nLibs < nPages) {
-            compilePage((*pages)[i - nLibs], false);   // posts the next step when it's done
+            compilePage((*pages)[i - nLibs], false);
         } else if (i - nLibs - nPages < nJobs) {
             compilePage((*jobs)[i - nLibs - nPages], true);
         } else if (i - nLibs - nPages - nJobs < nMigrations) {
             compileMigration((*migrations)[i - nLibs - nPages - nJobs]);
-            postNext();
         } else if (i - nLibs - nPages - nJobs == nMigrations && seed->has_value()) {
             compileSeed(**seed);
-            postNext();
         } else {
             if (!failed) out.bundle = makeBundlePtr(std::move(bundle));
             bundle.reset();
@@ -192,55 +223,87 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
         std::string importName(name.substr(0, name.size() - lib.path().extension().size()));
         if (!isIdentifier(importName)) {
             error({"can't be imported: the name before .ms must be a valid identifier", fileName, 0});
+            postNext();
             return;
         }
-        Value compileError;
-        const std::string& source = lib.contents();
-        CompiledProgram module = MiniScript::Interpreter::CompileModule(String(source.data(), source.size()),
-                                                                        String(fileName.c_str()), &compileError);
-        if (!compileError.IsNull()) {
-            error(scriptErrorFrom(compileError, fileName));
-            return;
-        }
-        bundle->libs[importName] = module;
-        libRefs[importName] = scanReferences(source);
+        auto self = shared_from_this();
+        const CodeFile* file = &lib;   // the sources outlive the job
+        compileInSlices(host->loop.get(), lib.contents(), fileName, true,
+                        [self, file, fileName, importName](CompiledProgram module, Value compileError) {
+                            if (!compileError.IsNull()) {
+                                self->error(scriptErrorFrom(compileError, fileName));
+                            } else {
+                                self->bundle->libs[importName] = module;
+                                self->libRefs[importName] = scanReferences(file->contents());
+                            }
+                            self->postNext();
+                        });
     }
 
     // A migration: compiled now, run only when it's applied. It may import
     // only its folder's helpers (never code/lib/, which may change after it
     // was applied); a single file imports nothing, and can't use `db`.
-    void compileMigration(const MigrationScript& m) {
-        std::string mainName = codeFileName(m.main.path());
+    // Compiles its helpers, then its main file, one after another.
+    struct MigrationCompile {
+        const MigrationScript* m = nullptr;
         MigrationProgram program;
-        program.fileName = mainName;
         std::set<std::string> helperNames;
         std::vector<std::pair<std::string, References>> refs;   // by file name
         bool ok = true;
-        for (const CodeFile& helper : m.helpers) {
-            std::string fileName = codeFileName(helper.path());
-            std::string_view base = helper.path().name();
-            std::string importName(base.substr(0, base.size() - 3));
-            Value compileError;
-            const std::string& source = helper.contents();
-            CompiledProgram module = MiniScript::Interpreter::CompileModule(String(source.data(), source.size()),
-                                                                            String(fileName.c_str()), &compileError);
-            if (!compileError.IsNull()) {
-                error(scriptErrorFrom(compileError, fileName));
-                ok = false;
-                continue;
-            }
-            program.helpers[importName] = module;
-            helperNames.insert(importName);
-            refs.emplace_back(fileName, scanReferences(source));
+    };
+
+    void compileMigration(const MigrationScript& m) {
+        auto mc = std::make_shared<MigrationCompile>();
+        mc->m = &m;   // the sources outlive the job
+        mc->program.fileName = codeFileName(m.main.path());
+        compileMigrationHelper(mc, 0);
+    }
+
+    // Compiles helper `index` of the migration, or once they're all done, its
+    // main file.
+    void compileMigrationHelper(std::shared_ptr<MigrationCompile> mc, size_t index) {
+        auto self = shared_from_this();
+        const MigrationScript& m = *mc->m;
+        if (index == m.helpers.size()) {
+            const std::string& mainName = mc->program.fileName;
+            compileInSlices(host->loop.get(), m.main.contents(), mainName, false,
+                            [self, mc](CompiledProgram compiled, Value compileError) {
+                                self->finishMigration(*mc, compiled, compileError);
+                                self->postNext();
+                            });
+            return;
         }
-        Value compileError;
-        program.compiled = compileProgram(m.main.contents(), mainName, &compileError);
+        const CodeFile& helper = m.helpers[index];
+        std::string fileName = codeFileName(helper.path());
+        std::string_view base = helper.path().name();
+        std::string importName(base.substr(0, base.size() - 3));
+        compileInSlices(host->loop.get(), helper.contents(), fileName, true,
+                        [self, mc, index, fileName, importName](CompiledProgram module, Value compileError) {
+                            if (!compileError.IsNull()) {
+                                self->error(scriptErrorFrom(compileError, fileName));
+                                mc->ok = false;
+                            } else {
+                                mc->program.helpers[importName] = module;
+                                mc->helperNames.insert(importName);
+                                mc->refs.emplace_back(fileName, scanReferences(mc->m->helpers[index].contents()));
+                            }
+                            self->compileMigrationHelper(mc, index + 1);
+                        });
+    }
+
+    // With the migration's files compiled: check what they import and use,
+    // and add it to the bundle.
+    void finishMigration(MigrationCompile& mc, const CompiledProgram& compiled, const Value& compileError) {
+        const MigrationScript& m = *mc.m;
+        const std::string& mainName = mc.program.fileName;
         if (!compileError.IsNull()) {
             error(scriptErrorFrom(compileError, mainName));
             return;
         }
-        refs.emplace_back(mainName, scanReferences(m.main.contents()));
-        for (const auto& [fileName, r] : refs) {
+        mc.program.compiled = compiled;
+        mc.refs.emplace_back(mainName, scanReferences(m.main.contents()));
+        bool ok = mc.ok;
+        for (const auto& [fileName, r] : mc.refs) {
             if (!m.folder && r.db) {
                 error({"uses db: a migration that uses the database must be a folder, with migrate.ms and its own "
                        "queries (code/migrations/" + m.name + "/)",
@@ -252,7 +315,7 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
                 ok = false;
             }
             for (const std::string& name : r.imports) {
-                if (helperNames.count(name)) continue;
+                if (mc.helperNames.count(name)) continue;
                 error({m.folder ? "imports \"" + name + "\", which isn't in its folder: a migration can't import "
                                   "app code (it may change later); copy what it needs into code/migrations/" +
                                   m.name + "/"
@@ -264,24 +327,27 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
         }
         const CompiledProgram* stub = stubFor("migrate", stubCache);
         if (!ok || !stub) return;
-        program.stub = {*stub};
-        bundle->migrations.emplace(m.number, std::move(program));
+        mc.program.stub = {*stub};
+        bundle->migrations.emplace(m.number, std::move(mc.program));
     }
 
     // code/seed.ms: its top level is the seed. Like a page, it may import
     // code/lib/.
     void compileSeed(const CodeFile& file) {
         std::string fileName = codeFileName(file.path());
-        Value compileError;
-        CompiledProgram compiled = compileProgram(file.contents(), fileName, &compileError);
-        if (!compileError.IsNull()) {
-            error(scriptErrorFrom(compileError, fileName));
-            return;
-        }
-        PageProgram program;
-        program.fileName = fileName;
-        program.compiled = compiled;
-        bundle->seed = std::move(program);
+        auto self = shared_from_this();
+        compileInSlices(host->loop.get(), file.contents(), fileName, false,
+                        [self, fileName](CompiledProgram compiled, Value compileError) {
+                            if (!compileError.IsNull()) {
+                                self->error(scriptErrorFrom(compileError, fileName));
+                            } else {
+                                PageProgram program;
+                                program.fileName = fileName;
+                                program.compiled = compiled;
+                                self->bundle->seed = std::move(program);
+                            }
+                            self->postNext();
+                        });
     }
 
     // Whether code with these references can reach `session`,
@@ -311,16 +377,23 @@ struct CompileJob : std::enable_shared_from_this<CompileJob> {
     // A page's .ms file, or (`jobFile`) one in code/jobs/.
     void compilePage(const CodeFile& file, bool jobFile) {
         std::string fileName = codeFileName(file.path());
-        Value compileError;
-        CompiledProgram compiled = compileProgram(file.contents(), fileName, &compileError);
-        if (!compileError.IsNull()) {
-            error(scriptErrorFrom(compileError, fileName));
-            postNext();
-            return;
-        }
+        auto self = shared_from_this();
+        const CodeFile* f = &file;   // the sources outlive the job
+        compileInSlices(host->loop.get(), file.contents(), fileName, false,
+                        [self, f, fileName, jobFile](CompiledProgram compiled, Value compileError) {
+                            if (!compileError.IsNull()) {
+                                self->error(scriptErrorFrom(compileError, fileName));
+                                self->postNext();
+                                return;
+                            }
+                            self->discoverPage(*f, fileName, jobFile, compiled);
+                        });
+    }
 
-        // Find the handlers by running the top level, as each request will,
-        // in slices among the requests being served.
+    // With a page (or job file) compiled: find its handlers by running the
+    // top level, as each request will, in slices among the requests being
+    // served. The run's end posts the next step.
+    void discoverPage(const CodeFile& file, const std::string& fileName, bool jobFile, const CompiledProgram& compiled) {
         auto run = std::make_unique<Run>();
         run->kind = Run::Kind::Discovery;
         run->jobFile = jobFile;
@@ -530,7 +603,7 @@ std::vector<CodeFile> libsReachedFrom(const std::vector<const std::string*>& sou
 }  // namespace
 
 void ScriptHost::Impl::compile(const ScriptSources& sources, std::function<void(CompiledScripts)> done) {
-    auto job = std::make_shared<CompileJob>();
+    auto job = std::make_shared<BundleCompile>();
     job->host = this;
     const ScriptSources* use = &sources;
     if (sources.only) {
@@ -568,14 +641,21 @@ constexpr uint64_t kDataInstructions = 1'000'000;
 
 void ScriptHost::Impl::evaluate(const std::string& source, const std::string& fileName, const std::string& global,
                                 std::function<void(EvaluatedData)> done) {
-    Value compileError;
-    CompiledProgram compiled = compileProgram(source, fileName, &compileError);
-    if (!compileError.IsNull()) {
-        EvaluatedData out;
-        out.error = scriptErrorFrom(compileError, fileName);
-        done(std::move(out));
-        return;
-    }
+    compileInSlices(loop.get(), source, fileName, false,
+                    [this, fileName, global, done](CompiledProgram compiled, Value compileError) {
+                        if (!compileError.IsNull()) {
+                            EvaluatedData out;
+                            out.error = scriptErrorFrom(compileError, fileName);
+                            done(std::move(out));
+                            return;
+                        }
+                        runData(compiled, fileName, global, done);
+                    });
+}
+
+// With a declaration or config file compiled: run it, and read `global`.
+void ScriptHost::Impl::runData(const CompiledProgram& compiled, const std::string& fileName, const std::string& global,
+                               std::function<void(EvaluatedData)> done) {
     auto run = std::make_unique<Run>();
     run->kind = Run::Kind::Data;
     run->host = this;

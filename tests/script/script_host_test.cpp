@@ -1257,3 +1257,56 @@ TEST_CASE("ScriptHost: a fragment returned for /x.md is Markdown, if it is") {
     CHECK_EQ(s.call("pages/h.ms", "get.c").body, "");
     CHECK_EQ(s.call("pages/h.ms", "get.a").body, "<div class=\"markdown\">\n<p><em>1</em></p>\n</div>\n");
 }
+
+TEST_CASE("ScriptHost: a large file is compiled in slices, while requests are served") {
+    Scripts s;
+    s.write("pages/q.ms", "get.quick = function(req)\n  return \"quick\"\nend function\n");
+    s.compile();
+    REQUIRE_MESSAGE(s.compiled.bundle, s.diagnostics());
+
+    // A lib and a page of 7,500 lines each: many slices apiece.
+    std::string lib, page = "import \"big\"\n";
+    for (int i = 0; i < 2500; i++) {
+        std::string n = std::to_string(i);
+        lib += "f" + n + " = function(x)\n  return x + " + n + "\nend function\n";
+        page += "g" + n + " = function(x)\n  return big.f" + n + "(x) * 2\nend function\n";
+    }
+    page += "get.sum = function(req)\n  return str(g0(1) + g2499(1))\nend function\n";
+    s.write("lib/big.ms", lib);
+    s.write("pages/big.ms", page);
+    std::vector<CodeFile> pages, libs;
+    s.readFiles(pages, libs);
+    auto t0 = SteadyClock::now();
+    auto compiling = std::async(std::launch::async, [&] { return s.host->compileScripts(pages, libs); });
+    SteadyClock::duration worst{};
+    int served = 0;
+    while (compiling.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+        auto start = SteadyClock::now();
+        HandlerOutcome o = s.call("pages/q.ms", "get.quick");
+        worst = std::max(worst, SteadyClock::now() - start);
+        CHECK_EQ(o.body, "quick");
+        served++;
+    }
+    auto compileTime = SteadyClock::now() - t0;
+    CompiledScripts result = compiling.get();
+    REQUIRE_MESSAGE(result.bundle, "compile failed");
+    MESSAGE("compile took ", std::chrono::duration_cast<std::chrono::milliseconds>(compileTime).count(),
+            " ms; ", served, " requests served meanwhile, the slowest in ",
+            std::chrono::duration_cast<std::chrono::microseconds>(worst).count(), " us");
+    CHECK(served > 5);
+    CHECK(worst < compileTime / 4);
+
+    // What was compiled in slices works: (1 + 0) * 2 + (1 + 2499) * 2.
+    s.app->scripts = result.bundle;
+    HandlerOutcome o = s.call("pages/big.ms", "get.sum");
+    REQUIRE_MESSAGE(o.kind == HandlerOutcome::Kind::Text, describe(o));
+    CHECK_EQ(o.body, "5002");
+
+    // And a data file of many slices.
+    std::string data = "rules = {}\n";
+    for (int i = 0; i < 1000; i++) data += "rules[\"/n" + std::to_string(i) + "\"] = \"login\"\n";
+    s.write("access.ms", data);
+    EvaluatedData d = s.host->evaluate(codeFile(s, "access.ms"), "rules");
+    REQUIRE_MESSAGE(!d.error, d.error->message);
+    CHECK(contains(toJson(d.value), "\"/n999\":\"login\""));
+}

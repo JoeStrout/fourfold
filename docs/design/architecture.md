@@ -119,7 +119,7 @@ Quick local work (reading a small template file, serializing a session) may run 
 | **I/O loop** (one, or a few) | Accepts connections, parses HTTP under limits, TLS, writes responses, holds SSE connections |
 | **Script thread** | Runs all VMs; renders templates (field values are `Value`s) |
 | **Worker pool** | SQLite and Postgres queries, file locking and atomic writes, outbound HTTP, DNS, SMTP, backups |
-| **Lifecycle thread** (one per app) | Watches `code/`, and builds a new `CompiledApp` while the old one keeps serving. The compiler needs MS2 to compile `.ms` files, so that step is posted to the script thread a file at a time, between requests (decided in M3; see [m3-results.md](m3-results.md)) |
+| **Lifecycle thread** (one per app) | Watches `code/`, and builds a new `CompiledApp` while the old one keeps serving. The compiler needs MS2 to compile `.ms` files, so that step is posted to the script thread a file at a time, between requests (decided in M3; see [m3-results.md](m3-results.md)), and each file a couple of hundred lines at a time (MS2's `CompileJob`, [#48](https://github.com/JoeStrout/miniscript2/issues/48)) |
 
 ### Using more than one core
 
@@ -473,7 +473,7 @@ Some examples of changes, and what each one touches:
 
 ## Open questions
 
-- ~~**Where the compiler's MS2 work runs.**~~ *Decided in M3:* on the script thread, sliced a file at a time, with each page's top level run as a scheduled discovery run. A request made during a large compile waits about one file's compile time (a few ms), not the whole compile's. A separate process (needing bytecode serialization) or a second GC heap (needing per-thread GCs) remain options if very large files make this a problem. See [m3-results.md](m3-results.md).
+- ~~**Where the compiler's MS2 work runs.**~~ *Decided in M3:* on the script thread, sliced a file at a time, with each page's top level run as a scheduled discovery run. A request made during a large compile waits about one file's compile time (a few ms), not the whole compile's; since MS2's resumable compiling (#48), at most a couple of hundred lines' compile time, however large the file. A separate process (needing bytecode serialization) or a second GC heap (needing per-thread GCs) remain options if very large files make this a problem. See [m3-results.md](m3-results.md).
 - **Per-VM memory budgets** with a shared GC. Maybe per-VM allocation accounting in MS2; otherwise a process-level limit plus restarting a worker process that exceeds it, which favors the several-processes model.
 - **Event loop and HTTP stack.** Asio vs. libuv vs. a small hand-rolled loop. HTTP/2 and TLS tilt toward existing libraries.
 - ~~**`Datum` serialization format.**~~ *Decided in M5:* JSON, behind the codec, so a binary form can be added later.
